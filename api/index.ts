@@ -3,7 +3,7 @@ import { connectMongo } from '../src/db/mongo.js';
 
 const app = createApp();
 
-let mongoReady: Promise<void> | null = null;
+let mongoReady: Promise<unknown> | null = null;
 
 export default async function handler(req: any, res: any) {
   try {
