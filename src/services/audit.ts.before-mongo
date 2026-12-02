@@ -1,0 +1,11 @@
+import type { Request } from 'express';
+import { q, type DB, pool } from '../db/pool.js';
+import { clientIp } from '../lib/http.js';
+
+export async function audit(req: Request, action: string, target?: { type: string; id: string | number }, details: object = {}, db: DB = pool) {
+  await q(
+    'INSERT INTO admin_activity_logs (admin_id, action, target_type, target_id, details, ip) VALUES ($1,$2,$3,$4,$5,$6)',
+    [req.admin?.id ?? null, action, target?.type ?? null, target ? String(target.id) : null, JSON.stringify(details), clientIp(req)],
+    db,
+  );
+}

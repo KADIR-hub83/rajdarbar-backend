@@ -1,0 +1,401 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { collection, withMongoTransaction } from '../db/mongo.js';
+import { isMongoDuplicateKey } from '../db/mongo.js';
+import { hashPassword, verifyPassword } from '../lib/crypto.js';
+import { conflict, forbidden, HttpError, notFound } from '../lib/errors.js';
+import { paged, pageQ, plainText, offsetOf } from '../lib/http.js';
+import { assertPasswordPolicy, emailSchema, mobileSchema, passwordSchema, usernameSchema } from '../services/auth.js';
+import { consumeOtp, channelOf, normalizeTarget, sendOtp } from '../services/otp.js';
+import { revokeAll, revokeSession, touchActivity } from '../services/sessions.js';
+
+const r = Router();
+const users = () => collection('users');
+const profiles = () => collection('user_profiles');
+const sessions = () => collection('user_sessions');
+const history = () => collection('login_history');
+const ledger = () => collection('virtual_points_ledger');
+const wallets = () => collection('virtual_points_accounts');
+
+/** Keep the API response keys compatible with the existing frontend. */
+export async function accountView(id: number) {
+  const [u, p, w] = await Promise.all([
+    users().findOne({ id, deletedAt: null }),
+    profiles().findOne({ userId: id }),
+    wallets().findOne({ userId: id }),
+  ]);
+
+  if (!u) return null;
+
+  const prefs = p?.preferences ?? {
+    theme: 'system',
+    language: 'en',
+    notifications: { announcements: true, points: true, results: true },
+    privacy: { locationConsent: false },
+  };
+
+  return {
+    id: u.id,
+    username: u.username,
+    email: u.email,
+    mobile: u.mobile,
+    email_verified_at: u.emailVerifiedAt,
+    mobile_verified_at: u.mobileVerifiedAt,
+    status: u.status,
+    created_at: u.createdAt,
+    last_login_at: u.lastLoginAt,
+    last_active_at: u.lastActiveAt,
+    full_name: p?.fullName ?? null,
+    avatar_url: p?.avatarUrl ?? null,
+    preferences: {
+      ...prefs,
+      privacy: {
+        ...prefs.privacy,
+        location_consent: prefs.privacy?.locationConsent ?? false,
+      },
+    },
+    balance: w?.balance ?? 0,
+  };
+}
+
+r.get('/', async (req, res) => {
+  res.json(await accountView(req.user!.id));
+});
+
+r.patch('/', async (req, res) => {
+  const b = z.object({
+    fullName: plainText(1, 80).nullable().optional(),
+    avatarUrl: z.url().max(500).nullable().optional(),
+  }).parse(req.body);
+
+  const update: Record<string, unknown> = { updatedAt: new Date() };
+  if ('fullName' in b) update.fullName = b.fullName ?? null;
+  if ('avatarUrl' in b) update.avatarUrl = b.avatarUrl ?? null;
+
+  await profiles().updateOne(
+    { userId: req.user!.id },
+    { $set: update }
+  );
+
+  res.json(await accountView(req.user!.id));
+});
+
+r.patch('/username', async (req, res) => {
+  const { username } = z.object({ username: usernameSchema }).parse(req.body);
+
+  try {
+    const result = await users().updateOne(
+      { id: req.user!.id, deletedAt: null },
+      {
+        $set: {
+          username,
+          usernameLower: username.toLowerCase(),
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (!result.matchedCount) throw notFound('User not found');
+  } catch (e) {
+    if (isMongoDuplicateKey(e)) {
+      throw conflict('That username is taken', 'USERNAME_TAKEN');
+    }
+    throw e;
+  }
+
+  res.json(await accountView(req.user!.id));
+});
+
+r.post('/change-password', async (req, res) => {
+  const b = z.object({
+    currentPassword: z.string().min(1),
+    newPassword: passwordSchema,
+  }).parse(req.body);
+
+  await assertPasswordPolicy(b.newPassword);
+
+  const u = await users().findOne({ id: req.user!.id, deletedAt: null });
+  if (!u) throw notFound('User not found');
+
+  if (!(await verifyPassword(b.currentPassword, u.passwordHash))) {
+    throw new HttpError(400, 'WRONG_PASSWORD', 'Current password is incorrect');
+  }
+
+  const newHash = await hashPassword(b.newPassword);
+
+  const result = await users().updateOne(
+    { id: u.id, passwordHash: u.passwordHash, deletedAt: null },
+    { $set: { passwordHash: newHash, updatedAt: new Date() } }
+  );
+
+  if (result.modifiedCount !== 1) {
+    throw new HttpError(409, 'PASSWORD_CHANGE_CONFLICT', 'Password changed concurrently; please try again');
+  }
+
+  // Sign out all other devices, preserve this current session.
+  await revokeAll('user', req.user!.id, req.user!.sid);
+  res.json({ ok: true });
+});
+
+// Change email/mobile by verifying OTP sent to the new contact.
+const ContactBody = z.object({
+  type: z.enum(['email', 'mobile']),
+  value: z.string().trim(),
+});
+
+const parseContact = (b: z.infer<typeof ContactBody>) =>
+  b.type === 'email' ? emailSchema.parse(b.value) : mobileSchema.parse(b.value);
+
+r.post('/contact/request', async (req, res) => {
+  const b = ContactBody.parse(req.body);
+  const value = normalizeTarget(parseContact(b));
+
+  const taken = await users().findOne({
+    id: { $ne: req.user!.id },
+    deletedAt: null,
+    $or: [
+      { emailLower: value.toLowerCase() },
+      { mobile: value },
+    ],
+  });
+
+  if (taken) {
+    throw conflict('That contact is already used by another account', 'CONTACT_TAKEN');
+  }
+
+  await sendOtp(req.user!.id, value, 'verify_contact');
+  res.json({ ok: true });
+});
+
+r.post('/contact/confirm', async (req, res) => {
+  const b = ContactBody.extend({
+    code: z.string().regex(/^\d{6}$/),
+  }).parse(req.body);
+
+  const value = normalizeTarget(parseContact(b));
+  const otp = await consumeOtp(value, 'verify_contact', b.code);
+
+  if (otp.userId !== req.user!.id) {
+    throw new HttpError(400, 'OTP_INVALID', 'The code is incorrect or has expired');
+  }
+
+  const now = new Date();
+
+  try {
+    if (channelOf(value) === 'email') {
+      await users().updateOne(
+        { id: req.user!.id, deletedAt: null },
+        {
+          $set: {
+            email: value,
+            emailLower: value.toLowerCase(),
+            emailVerifiedAt: now,
+            updatedAt: now,
+          },
+        }
+      );
+    } else {
+      await users().updateOne(
+        { id: req.user!.id, deletedAt: null },
+        {
+          $set: {
+            mobile: value,
+            mobileVerifiedAt: now,
+            updatedAt: now,
+          },
+        }
+      );
+    }
+  } catch (e) {
+    if (isMongoDuplicateKey(e)) {
+      throw conflict('That contact is already used by another account', 'CONTACT_TAKEN');
+    }
+    throw e;
+  }
+
+  res.json(await accountView(req.user!.id));
+});
+
+const Prefs = z.object({
+  theme: z.enum(['light', 'dark', 'system']).optional(),
+  language: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).optional(),
+  notifications: z.object({
+    announcements: z.boolean(),
+    points: z.boolean(),
+    results: z.boolean(),
+  }).partial().optional(),
+  privacy: z.object({
+    location_consent: z.boolean(),
+  }).partial().optional(),
+}).partial();
+
+r.get('/preferences', async (req, res) => {
+  const p = await profiles().findOne({ userId: req.user!.id });
+  res.json(p?.preferences ?? null);
+});
+
+r.patch('/preferences', async (req, res) => {
+  const b = Prefs.parse(req.body);
+  const set: Record<string, unknown> = { updatedAt: new Date() };
+
+  if (b.theme !== undefined) set['preferences.theme'] = b.theme;
+  if (b.language !== undefined) set['preferences.language'] = b.language;
+
+  if (b.notifications) {
+    for (const [key, value] of Object.entries(b.notifications)) {
+      set[`preferences.notifications.${key}`] = value;
+    }
+  }
+
+  if (b.privacy) {
+    for (const [key, value] of Object.entries(b.privacy)) {
+      if (key === 'location_consent') {
+        set['preferences.privacy.locationConsent'] = value;
+      }
+    }
+  }
+
+  await profiles().updateOne(
+    { userId: req.user!.id },
+    { $set: set }
+  );
+
+  const updated = await profiles().findOne({ userId: req.user!.id });
+  res.json(updated?.preferences ?? null);
+});
+
+r.get('/login-history', async (req, res) => {
+  const p = pageQ.parse(req.query);
+  const uid = req.user!.id;
+
+  const total = await history().countDocuments({ userId: uid });
+  const items = await history().find(
+    { userId: uid },
+    {
+      projection: {
+        id: 1,
+        success: 1,
+        failureReason: 1,
+        ip: 1,
+        deviceInfo: 1,
+        userAgent: 1,
+        approxLocation: 1,
+        createdAt: 1,
+      },
+    }
+  ).sort({ id: -1 }).skip(offsetOf(p)).limit(p.pageSize).toArray();
+
+  res.json(paged(items.map((l: any) => ({
+    id: l.id,
+    success: l.success,
+    failure_reason: l.failureReason,
+    ip: l.ip,
+    device_info: l.deviceInfo,
+    user_agent: l.userAgent,
+    approx_location: l.approxLocation,
+    created_at: l.createdAt,
+  })), total, p));
+});
+
+r.get('/sessions', async (req, res) => {
+  const uid = req.user!.id;
+  const sid = req.user!.sid;
+
+  const items = await sessions().find({
+    userId: uid,
+    revokedAt: null,
+    expiresAt: { $gt: new Date() },
+  }).sort({ lastSeenAt: -1 }).toArray();
+
+  res.json({
+    items: items.map((s: any) => ({
+      id: s.id,
+      device_info: s.deviceInfo,
+      user_agent: s.userAgent,
+      ip: s.ip,
+      created_at: s.createdAt,
+      last_seen_at: s.lastSeenAt,
+      current: s.id === sid,
+    })),
+  });
+});
+
+r.delete('/sessions/:sid', async (req, res) => {
+  const sid = String(req.params.sid).replace(/[^0-9a-f-]/gi, '');
+
+  const row = await sessions().findOne({
+    id: sid,
+    userId: req.user!.id,
+  });
+
+  if (!row) throw notFound('Session not found');
+
+  await revokeSession(row.id);
+  res.json({ ok: true });
+});
+
+r.post('/heartbeat', async (req, res) => {
+  const { seconds } = z.object({
+    seconds: z.number().int().min(1).max(120),
+  }).parse(req.body);
+
+  await touchActivity(req.user!.id, req.user!.sid, seconds);
+  res.json({ ok: true });
+});
+
+export async function anonymizeUser(userId: number, status: 'deleted' = 'deleted') {
+  await withMongoTransaction(async (session) => {
+    const now = new Date();
+
+    await users().updateOne(
+      { id: userId, deletedAt: null },
+      {
+        $set: {
+          status,
+          deletedAt: now,
+          username: `deleted_${userId}`,
+          usernameLower: `deleted_${userId}`,
+          email: null,
+          emailLower: null,
+          mobile: null,
+          emailVerifiedAt: null,
+          mobileVerifiedAt: null,
+          passwordHash: '!',
+          updatedAt: now,
+        },
+      },
+      { session }
+    );
+
+    await profiles().updateOne(
+      { userId },
+      { $set: { fullName: null, avatarUrl: null, updatedAt: now } },
+      { session }
+    );
+
+    await sessions().updateMany(
+      { userId, revokedAt: null },
+      { $set: { revokedAt: now } },
+      { session }
+    );
+
+    await collection('otp_codes').deleteMany({ userId }, { session });
+  });
+}
+
+r.delete('/', async (req, res) => {
+  const { password } = z.object({
+    password: z.string().min(1),
+  }).parse(req.body);
+
+  const u = await users().findOne({ id: req.user!.id, deletedAt: null });
+
+  if (!u || !(await verifyPassword(password, u.passwordHash))) {
+    throw forbidden('Password is incorrect', 'WRONG_PASSWORD');
+  }
+
+  await anonymizeUser(req.user!.id);
+  res.json({ ok: true });
+});
+
+export default r;

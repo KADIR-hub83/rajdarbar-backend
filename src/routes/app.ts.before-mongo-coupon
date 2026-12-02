@@ -1,0 +1,171 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { env } from '../config/env.js';
+import { one, q, tx } from '../db/pool.js';
+import { conflict, notFound } from '../lib/errors.js';
+import { idParam, offsetOf, paged, pageQ, plainText, Where } from '../lib/http.js';
+import { emitActivity } from '../lib/events.js';
+import { redeemLimiter } from '../middleware/limits.js';
+import { FAIRNESS, placePrediction, withDefaults } from '../services/games.js';
+import { applyPoints } from '../services/points.js';
+import { touchActivity } from '../services/sessions.js';
+import { accountView } from './me.js';
+
+const r = Router();
+const PRED_SELECT = `SELECT p.id, 'PRD-' || lpad(p.id::text, 8, '0') AS prediction_code, p.created_at, p.type, p.choice, p.points_staked, p.status,
+  g.id AS game_id, g.name AS game_name, p.round_id, pr.outcome, pr.points_awarded, pr.result_number
+  FROM predictions p JOIN games g ON g.id=p.game_id LEFT JOIN prediction_results pr ON pr.prediction_id=p.id`;
+
+/* ── Home dashboard ── */
+const ACTIVE_NOTIF = `(n.expires_at IS NULL OR n.expires_at > now()) AND n.deleted_at IS NULL`;
+r.get('/home', async (req, res) => {
+  const uid = req.user!.id;
+  await touchActivity(uid, req.user!.sid);
+  const [account, today, week, recent, announcements, unread, games, usage] = await Promise.all([
+    accountView(uid),
+    one(`SELECT count(*)::int AS predictions, COALESCE(sum(p.points_staked),0)::int AS points_used,
+                COALESCE((SELECT sum(amount) FROM virtual_points_ledger WHERE user_id=$1 AND kind='game_win' AND (created_at AT TIME ZONE $2)::date=(now() AT TIME ZONE $2)::date),0)::int AS points_won
+         FROM predictions p WHERE p.user_id=$1 AND (p.created_at AT TIME ZONE $2)::date=(now() AT TIME ZONE $2)::date`, [uid, env.APP_TIMEZONE]),
+    q(`SELECT d.day::text AS date, count(p.id)::int AS predictions FROM generate_series((now() AT TIME ZONE $2)::date - 6, (now() AT TIME ZONE $2)::date, '1 day') AS d(day)
+       LEFT JOIN predictions p ON p.user_id=$1 AND (p.created_at AT TIME ZONE $2)::date = d.day::date GROUP BY d.day ORDER BY d.day`, [uid, env.APP_TIMEZONE]),
+    q(`${PRED_SELECT} WHERE p.user_id=$1 ORDER BY p.id DESC LIMIT 5`, [uid]),
+    q(`SELECT n.id, n.title, n.body, n.created_at FROM notifications n WHERE n.user_id IS NULL AND n.type='announcement' AND ${ACTIVE_NOTIF} ORDER BY n.id DESC LIMIT 5`),
+    one(`SELECT count(*)::int AS n FROM notifications n WHERE (n.user_id=$1 OR n.user_id IS NULL) AND ${ACTIVE_NOTIF}
+         AND n.created_at >= (SELECT created_at FROM users WHERE id=$1)
+         AND NOT EXISTS (SELECT 1 FROM notification_reads nr WHERE nr.notification_id=n.id AND nr.user_id=$1)`, [uid]),
+    q(`SELECT g.id, g.name, g.slug, g.description, c.name AS category, (SELECT closes_at FROM game_rounds r WHERE r.game_id=g.id AND r.status='open') AS next_close
+       FROM games g LEFT JOIN game_categories c ON c.id=g.category_id WHERE g.status='active' AND g.deleted_at IS NULL ORDER BY g.id`),
+    one(`SELECT COALESCE(seconds,0)::int AS seconds FROM user_activity_days WHERE user_id=$1 AND day=(now() AT TIME ZONE $2)::date`, [uid, env.APP_TIMEZONE]),
+  ]);
+  res.json({ account, accountStatus: account.status, today: { ...today, usageSeconds: usage?.seconds ?? 0 }, last7Days: week, recentPredictions: recent, announcements, unreadNotifications: unread.n, games });
+});
+
+/* ── Points ── */
+r.get('/points', async (req, res) => {
+  const t = await one(`SELECT COALESCE(sum(amount) FILTER (WHERE amount>0),0)::int AS received, COALESCE(-sum(amount) FILTER (WHERE kind='game_stake'),0)::int AS used,
+     COALESCE(sum(amount) FILTER (WHERE kind='game_win'),0)::int AS awarded FROM virtual_points_ledger WHERE user_id=$1`, [req.user!.id]);
+  const a = await one('SELECT balance FROM virtual_points_accounts WHERE user_id=$1', [req.user!.id]);
+  res.json({ balance: a.balance, totals: t, notice: 'Virtual points are free, non-redeemable, non-transferable and have no cash value.' });
+});
+r.get('/points/ledger', async (req, res) => {
+  const p = pageQ.extend({ kind: z.string().optional() }).parse(req.query);
+  const w = new Where().add('user_id = ?', req.user!.id).add('kind = ?', p.kind);
+  const total = (await one(`SELECT count(*)::int n FROM virtual_points_ledger ${w.sql}`, w.params)).n;
+  const items = await q(`SELECT id, kind, amount, balance_after, reason, created_at FROM virtual_points_ledger ${w.sql} ORDER BY id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params);
+  res.json(paged(items, total, p));
+});
+
+/* ── Games & predictions ── */
+r.get('/games', async (_req, res) => res.json({ items: await q(
+  `SELECT g.id, g.name, g.slug, g.description, g.config, c.name AS category,
+     (SELECT json_build_object('id', r.id, 'closes_at', r.closes_at, 'commitment', r.commitment) FROM game_rounds r WHERE r.game_id=g.id AND r.status='open') AS open_round
+   FROM games g LEFT JOIN game_categories c ON c.id=g.category_id WHERE g.status='active' AND g.deleted_at IS NULL ORDER BY g.id`)
+  .then((rows) => rows.map((g) => ({ ...g, config: withDefaults(g.config) }))) }));
+
+r.get('/games/:id', async (req, res) => {
+  const g = await one(`SELECT g.id, g.name, g.slug, g.description, g.rules, g.status, g.config, c.name AS category FROM games g LEFT JOIN game_categories c ON c.id=g.category_id
+                       WHERE g.id=$1 AND g.deleted_at IS NULL AND g.status IN ('active','paused')`, [idParam(req)]);
+  if (!g) throw notFound('Game not found');
+  const [open, past] = await Promise.all([
+    one(`SELECT id, opens_at, closes_at, commitment FROM game_rounds WHERE game_id=$1 AND status='open'`, [g.id]),
+    q(`SELECT id, closes_at, status, commitment, CASE WHEN status='settled' THEN seed END AS seed, result_number, settled_at
+       FROM game_rounds WHERE game_id=$1 AND status<>'open' ORDER BY id DESC LIMIT 20`, [g.id]),
+  ]);
+  res.json({ ...g, config: withDefaults(g.config), openRound: open ?? null, pastRounds: past, fairness: FAIRNESS });
+});
+
+r.post('/games/:id/predict', async (req, res) => {
+  const b = z.object({ type: z.enum(['exact', 'parity']), choice: z.string().trim().min(1).max(5), points: z.number().int().positive() }).parse(req.body);
+  const p = await placePrediction(req.user!.id, idParam(req), b);
+  await touchActivity(req.user!.id, req.user!.sid);
+  const bal = await one('SELECT balance FROM virtual_points_accounts WHERE user_id=$1', [req.user!.id]);
+  res.status(201).json({ prediction: { ...p, prediction_code: `PRD-${String(p.id).padStart(8, '0')}` }, balance: bal.balance });
+});
+
+r.get('/predictions', async (req, res) => {
+  const p = pageQ.extend({ status: z.enum(['pending', 'completed', 'cancelled']).optional(), gameId: z.coerce.number().int().optional() }).parse(req.query);
+  const w = new Where().add('p.user_id = ?', req.user!.id).add('p.status = ?', p.status).add('p.game_id = ?', p.gameId);
+  const total = (await one(`SELECT count(*)::int n FROM predictions p ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`${PRED_SELECT} ${w.sql} ORDER BY p.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+r.get('/predictions/:id', async (req, res) => {
+  const row = await one(`${PRED_SELECT} WHERE p.id=$1 AND p.user_id=$2`, [idParam(req), req.user!.id]);
+  if (!row) throw notFound('Prediction not found');
+  res.json(row);
+});
+
+/* ── Coupons ── */
+r.post('/coupons/redeem', redeemLimiter, async (req, res) => {
+  const { code } = z.object({ code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_-]{4,32}$/, 'Invalid coupon code') }).parse(req.body);
+  const out = await tx(async (c) => {
+    const cp = await one('SELECT * FROM coupons WHERE code=$1 AND deleted_at IS NULL FOR UPDATE', [code], c);
+    const invalid = () => conflict('This coupon is not valid', 'COUPON_INVALID');
+    if (!cp || cp.status !== 'active') throw invalid();
+    if (cp.expires_at && new Date(cp.expires_at) <= new Date()) throw conflict('This coupon has expired', 'COUPON_EXPIRED');
+    if (cp.max_redemptions !== null && cp.redeemed_count >= cp.max_redemptions) throw conflict('This coupon has been fully redeemed', 'COUPON_EXHAUSTED');
+    const mine = (await one('SELECT count(*)::int n FROM coupon_redemptions WHERE coupon_id=$1 AND user_id=$2', [cp.id, req.user!.id], c)).n;
+    if (mine >= cp.per_user_limit) throw conflict('You have already used this coupon', 'COUPON_LIMIT');
+    await q('SELECT 1 FROM virtual_points_accounts WHERE user_id=$1 FOR UPDATE', [req.user!.id], c);
+    const red = await one('INSERT INTO coupon_redemptions (coupon_id, user_id, points) VALUES ($1,$2,$3) RETURNING id', [cp.id, req.user!.id, cp.points], c);
+    const l = await applyPoints(c, { userId: req.user!.id, kind: 'coupon', amount: cp.points, refType: 'coupon_redemption', refId: red.id, reason: `Coupon ${cp.code}` });
+    await q('UPDATE coupon_redemptions SET ledger_id=$2 WHERE id=$1', [red.id, l.id], c);
+    await q('UPDATE coupons SET redeemed_count = redeemed_count + 1 WHERE id=$1', [cp.id], c);
+    return { points: cp.points, balance: l.balance_after };
+  });
+  emitActivity('coupon');
+  res.json(out);
+});
+
+/* ── Notifications ── */
+r.get('/notifications', async (req, res) => {
+  const p = pageQ.parse(req.query); const uid = req.user!.id;
+  const base = `FROM notifications n WHERE (n.user_id=$1 OR n.user_id IS NULL) AND ${ACTIVE_NOTIF} AND n.created_at >= (SELECT created_at FROM users WHERE id=$1)`;
+  const total = (await one(`SELECT count(*)::int n ${base}`, [uid])).n;
+  const items = await q(`SELECT n.id, n.type, n.title, n.body, n.created_at,
+    EXISTS (SELECT 1 FROM notification_reads nr WHERE nr.notification_id=n.id AND nr.user_id=$1) AS read ${base} ORDER BY n.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [uid]);
+  res.json(paged(items, total, p));
+});
+r.post('/notifications/read-all', async (req, res) => {
+  await q(`INSERT INTO notification_reads (user_id, notification_id) SELECT $1, n.id FROM notifications n
+           WHERE (n.user_id=$1 OR n.user_id IS NULL) AND n.deleted_at IS NULL ON CONFLICT DO NOTHING`, [req.user!.id]);
+  res.json({ ok: true });
+});
+r.post('/notifications/:id/read', async (req, res) => {
+  const n = await one('SELECT id FROM notifications WHERE id=$1 AND (user_id=$2 OR user_id IS NULL)', [idParam(req), req.user!.id]);
+  if (!n) throw notFound('Notification not found');
+  await q('INSERT INTO notification_reads (user_id, notification_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [req.user!.id, n.id]);
+  res.json({ ok: true });
+});
+
+/* ── Support ── */
+r.post('/support/tickets', async (req, res) => {
+  const b = z.object({ subject: plainText(3, 120), message: plainText(3, 4000) }).parse(req.body);
+  const t = await tx(async (c) => {
+    const t = await one('INSERT INTO support_tickets (user_id, subject) VALUES ($1,$2) RETURNING *', [req.user!.id, b.subject], c);
+    await q(`INSERT INTO ticket_messages (ticket_id, author_type, user_id, body) VALUES ($1,'user',$2,$3)`, [t.id, req.user!.id, b.message], c);
+    return t;
+  });
+  emitActivity('ticket');
+  res.status(201).json(t);
+});
+r.get('/support/tickets', async (req, res) => {
+  const p = pageQ.parse(req.query);
+  const total = (await one('SELECT count(*)::int n FROM support_tickets WHERE user_id=$1', [req.user!.id])).n;
+  res.json(paged(await q(`SELECT id, subject, status, priority, created_at, updated_at FROM support_tickets WHERE user_id=$1 ORDER BY updated_at DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [req.user!.id]), total, p));
+});
+r.get('/support/tickets/:id', async (req, res) => {
+  const t = await one('SELECT id, subject, status, priority, created_at, updated_at FROM support_tickets WHERE id=$1 AND user_id=$2', [idParam(req), req.user!.id]);
+  if (!t) throw notFound('Ticket not found');
+  res.json({ ...t, messages: await q('SELECT id, author_type, body, created_at FROM ticket_messages WHERE ticket_id=$1 ORDER BY id', [t.id]) });
+});
+r.post('/support/tickets/:id/messages', async (req, res) => {
+  const { message } = z.object({ message: plainText(1, 4000) }).parse(req.body);
+  const t = await one('SELECT id, status FROM support_tickets WHERE id=$1 AND user_id=$2', [idParam(req), req.user!.id]);
+  if (!t) throw notFound('Ticket not found');
+  if (t.status === 'closed') throw conflict('This ticket is closed', 'TICKET_CLOSED');
+  await q(`INSERT INTO ticket_messages (ticket_id, author_type, user_id, body) VALUES ($1,'user',$2,$3)`, [t.id, req.user!.id, message]);
+  await q(`UPDATE support_tickets SET status='open' WHERE id=$1`, [t.id]);
+  res.status(201).json({ ok: true });
+});
+
+export default r;

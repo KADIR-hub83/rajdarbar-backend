@@ -1,0 +1,140 @@
+import ExcelJS from 'exceljs';
+import PDFDocument from 'pdfkit';
+import { q } from '../db/pool.js';
+import { Where, likePattern } from '../lib/http.js';
+import { inRange, resolveRange, RangeQ } from './analytics.js';
+import { z } from 'zod';
+
+export const REPORT_TYPES = ['registrations', 'active-users', 'game-activity', 'predictions', 'points', 'coupons', 'admin-activity'] as const;
+export type ReportType = (typeof REPORT_TYPES)[number];
+type Col = { key: string; label: string };
+export interface Report { title: string; columns: Col[]; rows: Record<string, any>[]; summary: Record<string, any>; truncated: boolean }
+
+export const ReportQ = RangeQ.extend({ search: z.string().trim().max(100).optional(), status: z.string().max(30).optional(), format: z.enum(['json', 'csv', 'xlsx', 'pdf']).default('json') });
+const MAX_ROWS = 50_000;
+
+export async function buildReport(type: ReportType, input: z.infer<typeof ReportQ>, opts: { wide?: boolean } = {}): Promise<Report & { filters: Record<string, string> }> {
+  const { from, to, tz } = resolveRange({ ...input, range: input.from && input.to ? 'custom' : input.range }, opts.wide);
+  const w = new Where().add('1=1' as any);
+  w.conds = []; w.params = [from, to, tz];
+  const s = input.search ? likePattern(input.search) : undefined;
+  const filters: Record<string, string> = { 'Date range': `${from} to ${to}`, Timezone: tz };
+  if (input.search) filters.Search = input.search;
+  if (input.status) filters.Status = input.status;
+  let sql = '', columns: Col[] = [], title = '';
+  const lim = `LIMIT ${MAX_ROWS + 1}`;
+  switch (type) {
+    case 'registrations':
+      title = 'User Registration Report';
+      columns = [['id', 'User ID'], ['username', 'Username'], ['email', 'Email'], ['mobile', 'Mobile'], ['status', 'Status'], ['created_at', 'Registered'], ['last_active_at', 'Last active'], ['balance', 'Points']].map(([key, label]) => ({ key, label }));
+      w.raw(inRange('u.created_at')); w.add('u.status = ?', input.status); w.add('(u.username ILIKE ? OR u.email ILIKE ? OR u.mobile ILIKE ?)', s);
+      sql = `SELECT u.id, u.username, u.email, u.mobile, u.status, u.created_at, u.last_active_at, a.balance FROM users u LEFT JOIN virtual_points_accounts a ON a.user_id=u.id ${w.sql} ORDER BY u.id DESC ${lim}`; break;
+    case 'active-users':
+      title = 'Active Users Report';
+      columns = [['user_id', 'User ID'], ['username', 'Username'], ['days_active', 'Days active'], ['minutes_in_app', 'Minutes in app'], ['last_seen', 'Last seen']].map(([key, label]) => ({ key, label }));
+      w.raw(`a.day BETWEEN $1::date AND $2::date AND $3::text IS NOT NULL`); w.add('u.username ILIKE ?', s);
+      sql = `SELECT u.id AS user_id, u.username, count(*)::int AS days_active, round(sum(a.seconds)/60.0)::int AS minutes_in_app, max(a.last_seen_at) AS last_seen
+             FROM user_activity_days a JOIN users u ON u.id=a.user_id ${w.sql} GROUP BY u.id ORDER BY days_active DESC, u.id ${lim}`; break;
+    case 'game-activity':
+      title = 'Game Activity Report';
+      columns = [['game_id', 'Game ID'], ['name', 'Game'], ['status', 'Status'], ['predictions', 'Predictions'], ['players', 'Players'], ['points_staked', 'Points staked'], ['points_paid', 'Points awarded'], ['rounds_settled', 'Rounds settled']].map(([key, label]) => ({ key, label }));
+      w.raw('g.deleted_at IS NULL'); w.add('g.name ILIKE ?', s); w.add('g.status = ?', input.status);
+      sql = `SELECT g.id AS game_id, g.name, g.status,
+               (SELECT count(*) FROM predictions p WHERE p.game_id=g.id AND ${inRange('p.created_at')})::int AS predictions,
+               (SELECT count(DISTINCT user_id) FROM predictions p WHERE p.game_id=g.id AND ${inRange('p.created_at')})::int AS players,
+               (SELECT COALESCE(sum(points_staked),0) FROM predictions p WHERE p.game_id=g.id AND ${inRange('p.created_at')})::int AS points_staked,
+               (SELECT COALESCE(sum(r.points_awarded),0) FROM prediction_results r JOIN predictions p ON p.id=r.prediction_id WHERE p.game_id=g.id AND r.outcome='won' AND ${inRange('r.created_at')})::int AS points_paid,
+               (SELECT count(*) FROM game_rounds gr WHERE gr.game_id=g.id AND gr.status='settled' AND ${inRange('gr.settled_at')})::int AS rounds_settled
+             FROM games g ${w.sql} ORDER BY predictions DESC ${lim}`; break;
+    case 'predictions':
+      title = 'Prediction Report';
+      columns = [['code', 'Prediction ID'], ['user_id', 'User ID'], ['game', 'Game'], ['type', 'Type'], ['choice', 'Choice'], ['points_staked', 'Staked'], ['status', 'Status'], ['outcome', 'Outcome'], ['points_awarded', 'Awarded'], ['created_at', 'Date']].map(([key, label]) => ({ key, label }));
+      w.raw(inRange('p.created_at')); w.add('p.status = ?', input.status); w.add('(g.name ILIKE ? OR u.username ILIKE ? OR p.id::text = ?)', s);
+      if (s) w.params[w.params.length - 1] = s; // exact id match handled below
+      sql = `SELECT 'PRD-' || lpad(p.id::text, 8, '0') AS code, p.user_id, g.name AS game, p.type, p.choice, p.points_staked, p.status, r.outcome, r.points_awarded, p.created_at
+             FROM predictions p JOIN games g ON g.id=p.game_id JOIN users u ON u.id=p.user_id LEFT JOIN prediction_results r ON r.prediction_id=p.id ${w.sql} ORDER BY p.id DESC ${lim}`; break;
+    case 'points':
+      title = 'Virtual Points Report';
+      columns = [['id', 'Entry ID'], ['user_id', 'User ID'], ['username', 'Username'], ['kind', 'Type'], ['amount', 'Amount'], ['balance_after', 'Balance after'], ['reason', 'Reason'], ['created_at', 'Date']].map(([key, label]) => ({ key, label }));
+      w.raw(inRange('l.created_at')); w.add('l.kind = ?', input.status); w.add('(u.username ILIKE ? OR l.reason ILIKE ?)', s);
+      sql = `SELECT l.id, l.user_id, u.username, l.kind, l.amount, l.balance_after, l.reason, l.created_at FROM virtual_points_ledger l JOIN users u ON u.id=l.user_id ${w.sql} ORDER BY l.id DESC ${lim}`; break;
+    case 'coupons':
+      title = 'Coupon Report';
+      columns = [['code', 'Code'], ['username', 'User'], ['points', 'Points'], ['created_at', 'Redeemed at']].map(([key, label]) => ({ key, label }));
+      w.raw(inRange('cr.created_at')); w.add('(c.code ILIKE ? OR u.username ILIKE ?)', s);
+      sql = `SELECT c.code, u.username, cr.points, cr.created_at FROM coupon_redemptions cr JOIN coupons c ON c.id=cr.coupon_id JOIN users u ON u.id=cr.user_id ${w.sql} ORDER BY cr.id DESC ${lim}`; break;
+    case 'admin-activity':
+      title = 'Admin Activity Report';
+      columns = [['id', 'Log ID'], ['admin', 'Admin'], ['action', 'Action'], ['target', 'Target'], ['ip', 'IP'], ['created_at', 'Date']].map(([key, label]) => ({ key, label }));
+      w.raw(inRange('l.created_at')); w.add('(a.name ILIKE ? OR l.action ILIKE ?)', s);
+      sql = `SELECT l.id, COALESCE(a.name,'system') AS admin, l.action, COALESCE(l.target_type || '#' || l.target_id, '') AS target, l.ip, l.created_at
+             FROM admin_activity_logs l LEFT JOIN admins a ON a.id=l.admin_id ${w.sql} ORDER BY l.id DESC ${lim}`; break;
+  }
+  if (type === 'predictions' && input.search) { // allow searching by numeric prediction id as well
+    sql = sql.replace(/p\.id::text = \$\d+/, `(p.id::text = '${String(input.search).replace(/\D/g, '') || '-1'}')`);
+  }
+  let rows = await q(sql, w.params);
+  const truncated = rows.length > MAX_ROWS; if (truncated) rows = rows.slice(0, MAX_ROWS);
+  const summary: Record<string, any> = { 'Total rows': rows.length };
+  const sum = (k: string) => rows.reduce((a, r) => a + (Number(r[k]) || 0), 0);
+  if (type === 'predictions') { summary['Points staked'] = sum('points_staked'); summary['Points awarded'] = sum('points_awarded'); }
+  if (type === 'points') { summary['Net points'] = sum('amount'); }
+  if (type === 'coupons') { summary['Points issued'] = sum('points'); }
+  if (type === 'game-activity') { summary['Predictions'] = sum('predictions'); summary['Points staked'] = sum('points_staked'); summary['Points awarded'] = sum('points_paid'); }
+  return { title, columns, rows, summary, truncated, filters };
+}
+
+const cell = (v: any) => v instanceof Date ? v.toISOString().replace('T', ' ').slice(0, 19) : v ?? '';
+const csvEscape = (v: any) => {
+  let s = String(cell(v));
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // neutralise spreadsheet formula injection
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+export const toCsv = (r: Report) => '\uFEFF' + [r.columns.map((c) => csvEscape(c.label)).join(','), ...r.rows.map((row) => r.columns.map((c) => csvEscape(row[c.key])).join(','))].join('\r\n');
+
+export async function toXlsx(r: Report & { filters: Record<string, string> }) {
+  const wb = new ExcelJS.Workbook();
+  wb.created = new Date();
+  const ws = wb.addWorksheet(r.title.slice(0, 31));
+  ws.addRow([r.title]).font = { bold: true, size: 14 };
+  ws.addRow([`Generated: ${new Date().toISOString()}`]);
+  for (const [k, v] of Object.entries(r.filters)) ws.addRow([`${k}: ${v}`]);
+  ws.addRow([]);
+  const head = ws.addRow(r.columns.map((c) => c.label)); head.font = { bold: true };
+  for (const row of r.rows) ws.addRow(r.columns.map((c) => { const v = cell(row[c.key]); return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v; }));
+  r.columns.forEach((_, i) => { ws.getColumn(i + 1).width = 18; });
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+export function toPdf(r: Report & { filters: Record<string, string> }, generatedBy: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 36, bufferPages: true, info: { Title: r.title } });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c) => chunks.push(c)); doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject);
+    doc.fontSize(18).font('Helvetica-Bold').text(r.title);
+    doc.moveDown(0.3).fontSize(9).font('Helvetica').fillColor('#444')
+      .text(`Generated: ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC   |   By: ${generatedBy}`)
+      .text('Filters: ' + Object.entries(r.filters).map(([k, v]) => `${k}: ${v}`).join('   |   '))
+      .text('Summary: ' + Object.entries(r.summary).map(([k, v]) => `${k}: ${v}`).join('   |   '));
+    if (r.truncated) doc.fillColor('#b00').text(`Output truncated to ${MAX_ROWS} rows.`);
+    doc.fillColor('#000').moveDown(0.8);
+    const left = doc.page.margins.left, width = doc.page.width - left - doc.page.margins.right, cw = width / r.columns.length;
+    const header = () => {
+      const y = doc.y; doc.font('Helvetica-Bold').fontSize(8);
+      doc.rect(left, y - 2, width, 14).fill('#eeeeee').fillColor('#000');
+      r.columns.forEach((c, i) => doc.text(c.label, left + i * cw + 3, y, { width: cw - 6, height: 10, ellipsis: true, lineBreak: false }));
+      doc.y = y + 15; doc.font('Helvetica').fontSize(8);
+    };
+    header();
+    if (!r.rows.length) doc.moveDown().text('No records match these filters.');
+    for (const row of r.rows) {
+      if (doc.y > doc.page.height - doc.page.margins.bottom - 14) { doc.addPage(); header(); }
+      const y = doc.y;
+      r.columns.forEach((c, i) => doc.text(String(cell(row[c.key])), left + i * cw + 3, y, { width: cw - 6, height: 10, ellipsis: true, lineBreak: false }));
+      doc.y = y + 12;
+    }
+    const n = doc.bufferedPageRange().count;
+    for (let i = 0; i < n; i++) { doc.switchToPage(i); doc.fontSize(8).fillColor('#666').text(`Page ${i + 1} of ${n}`, left, doc.page.height - 26, { width, align: 'right', lineBreak: false }); }
+    doc.end();
+  });
+}

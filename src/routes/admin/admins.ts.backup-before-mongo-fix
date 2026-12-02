@@ -1,0 +1,130 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { isUniqueViolation, one, q, tx } from '../../db/pool.js';
+import { hashPassword } from '../../lib/crypto.js';
+import { conflict, forbidden, HttpError, notFound } from '../../lib/errors.js';
+import { idParam, likePattern, offsetOf, paged, pageQ, plainText, Where } from '../../lib/http.js';
+import { can } from '../../middleware/auth.js';
+import { audit } from '../../services/audit.js';
+import { emailSchema } from '../../services/auth.js';
+import { revokeAll } from '../../services/sessions.js';
+
+export const PERMISSIONS = [
+  'users.read', 'users.write', 'users.status', 'users.delete', 'points.read', 'points.adjust', 'games.read', 'games.write', 'predictions.read', 'predictions.manage',
+  'coupons.read', 'coupons.write', 'reports.read', 'analytics.read', 'notifications.write', 'tickets.read', 'tickets.write', 'logs.read', 'admins.read', 'admins.write',
+  'roles.write', 'settings.read', 'settings.write'] as const;
+
+const r = Router();
+const strongPw = z.string().min(10).max(128).refine((p) => /[A-Za-z]/.test(p) && /\d/.test(p), 'Needs a letter and a number');
+const roleOf = async (name: string) => { const x = await one('SELECT id, name FROM admin_roles WHERE name=$1', [name]); if (!x) throw notFound('Role not found'); return x; };
+
+async function guardTarget(req: any, targetId: number, opts: { allowSelf?: boolean } = {}) {
+  const t = await one(`SELECT a.*, r.name AS role FROM admins a JOIN admin_roles r ON r.id=a.role_id WHERE a.id=$1 AND a.deleted_at IS NULL`, [targetId]);
+  if (!t) throw notFound('Admin not found');
+  if (!opts.allowSelf && t.id === req.admin.id) throw forbidden('You cannot do this to your own account', 'SELF_ACTION');
+  if (t.role === 'super_admin' && req.admin.role !== 'super_admin') throw forbidden('Only a Super Admin can manage a Super Admin', 'SUPER_ONLY');
+  return t;
+}
+async function assertNotLastSuper(target: any) {
+  if (target.role !== 'super_admin') return;
+  const n = (await one(`SELECT count(*)::int n FROM admins a JOIN admin_roles r ON r.id=a.role_id WHERE r.name='super_admin' AND a.status='active' AND a.deleted_at IS NULL AND a.id<>$1`, [target.id])).n;
+  if (n === 0) throw conflict('At least one active Super Admin must remain', 'LAST_SUPER_ADMIN');
+}
+
+/* Admins */
+r.get('/admins', can('admins.read'), async (req, res) => {
+  const p = pageQ.extend({ search: z.string().max(80).optional(), status: z.enum(['active', 'suspended']).optional() }).parse(req.query);
+  const w = new Where().raw('a.deleted_at IS NULL').add('a.status = ?', p.status).add('(a.name ILIKE ? OR a.email ILIKE ?)', p.search && likePattern(p.search));
+  const total = (await one(`SELECT count(*)::int n FROM admins a ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`SELECT a.id, a.name, a.email, a.status, a.last_login_at, a.created_at, r.name AS role, r.label AS role_label FROM admins a JOIN admin_roles r ON r.id=a.role_id
+    ${w.sql} ORDER BY a.id LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+r.post('/admins', can('admins.write'), async (req, res) => {
+  const b = z.object({ name: plainText(2, 80), email: emailSchema, role: z.string(), password: strongPw }).parse(req.body);
+  const role = await roleOf(b.role);
+  if (role.name === 'super_admin' && req.admin!.role !== 'super_admin') throw forbidden('Only a Super Admin can create a Super Admin', 'SUPER_ONLY');
+  try {
+    const a = await one(`INSERT INTO admins (name, email, password_hash, role_id, must_change_password, created_by) VALUES ($1,$2,$3,$4,true,$5) RETURNING id, name, email, status`,
+      [b.name, b.email, await hashPassword(b.password), role.id, req.admin!.id]);
+    await audit(req, 'admin.create', { type: 'admin', id: a.id }, { email: b.email, role: role.name });
+    res.status(201).json({ ...a, role: role.name });
+  } catch (e) { if (isUniqueViolation(e)) throw conflict('An admin with this email already exists', 'DUPLICATE'); throw e; }
+});
+r.patch('/admins/:id', can('admins.write'), async (req, res) => {
+  const id = idParam(req); const b = z.object({ name: plainText(2, 80).optional(), role: z.string().optional() }).parse(req.body);
+  const t = await guardTarget(req, id);
+  let roleId = t.role_id;
+  if (b.role) {
+    const role = await roleOf(b.role);
+    if (role.name === 'super_admin' && req.admin!.role !== 'super_admin') throw forbidden('Only a Super Admin can assign Super Admin', 'SUPER_ONLY');
+    if (role.name !== 'super_admin') await assertNotLastSuper(t);
+    roleId = role.id;
+  }
+  await q('UPDATE admins SET name=COALESCE($2,name), role_id=$3 WHERE id=$1', [id, b.name ?? null, roleId]);
+  await audit(req, 'admin.edit', { type: 'admin', id }, { before: { name: t.name, role: t.role }, after: b });
+  res.json({ ok: true });
+});
+r.post('/admins/:id/status', can('admins.write'), async (req, res) => {
+  const id = idParam(req); const { action } = z.object({ action: z.enum(['suspend', 'reactivate']) }).parse(req.body);
+  const t = await guardTarget(req, id);
+  if (action === 'suspend') await assertNotLastSuper(t);
+  await q('UPDATE admins SET status=$2 WHERE id=$1', [id, action === 'suspend' ? 'suspended' : 'active']);
+  if (action === 'suspend') await revokeAll('admin', id);
+  await audit(req, `admin.${action}`, { type: 'admin', id }); res.json({ ok: true });
+});
+r.delete('/admins/:id', can('admins.write'), async (req, res) => {
+  const id = idParam(req); const t = await guardTarget(req, id);
+  await assertNotLastSuper(t);
+  await q(`UPDATE admins SET status='deleted', deleted_at=now() WHERE id=$1`, [id]);
+  await revokeAll('admin', id);
+  await audit(req, 'admin.delete', { type: 'admin', id }, { email: t.email }); res.json({ ok: true });
+});
+r.get('/admins/:id/logins', can('admins.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const total = (await one('SELECT count(*)::int n FROM login_history WHERE admin_id=$1', [id])).n;
+  res.json(paged(await q(`SELECT id, success, failure_reason, ip, user_agent, created_at FROM login_history WHERE admin_id=$1 ORDER BY id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+r.get('/admins/:id/activity', can('logs.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const total = (await one('SELECT count(*)::int n FROM admin_activity_logs WHERE admin_id=$1', [id])).n;
+  res.json(paged(await q(`SELECT id, action, target_type, target_id, details, ip, created_at FROM admin_activity_logs WHERE admin_id=$1 ORDER BY id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+
+/* Roles & permissions */
+r.get('/roles', can('admins.read'), async (_req, res) => res.json({ permissionCatalog: PERMISSIONS, items: await q(
+  `SELECT r.id, r.name, r.label, r.description, r.is_system, COALESCE(array_agg(p.permission ORDER BY p.permission) FILTER (WHERE p.permission IS NOT NULL), '{}') AS permissions,
+          (SELECT count(*)::int FROM admins a WHERE a.role_id=r.id AND a.deleted_at IS NULL) AS admins
+   FROM admin_roles r LEFT JOIN admin_permissions p ON p.role_id=r.id GROUP BY r.id ORDER BY r.id`) }));
+const Perms = z.array(z.enum(PERMISSIONS)).max(PERMISSIONS.length);
+r.post('/roles', can('roles.write'), async (req, res) => {
+  const b = z.object({ name: z.string().regex(/^[a-z][a-z0-9_]{1,40}$/), label: plainText(2, 60), description: plainText(1, 200).optional(), permissions: Perms }).parse(req.body);
+  const role = await tx(async (c) => {
+    const x = await one('INSERT INTO admin_roles (name, label, description) VALUES ($1,$2,$3) RETURNING *', [b.name, b.label, b.description ?? null], c);
+    for (const p of b.permissions) await q('INSERT INTO admin_permissions (role_id, permission) VALUES ($1,$2)', [x.id, p], c);
+    await audit(req, 'role.create', { type: 'role', id: x.id }, b, c);
+    return x;
+  });
+  res.status(201).json(role);
+});
+r.put('/roles/:id/permissions', can('roles.write'), async (req, res) => {
+  const id = idParam(req); const { permissions } = z.object({ permissions: Perms }).parse(req.body);
+  const role = await one('SELECT * FROM admin_roles WHERE id=$1', [id]);
+  if (!role) throw notFound('Role not found');
+  if (role.name === 'super_admin') throw forbidden('The Super Admin role cannot be changed', 'SYSTEM_ROLE');
+  await tx(async (c) => {
+    await q('DELETE FROM admin_permissions WHERE role_id=$1', [id], c);
+    for (const p of permissions) await q('INSERT INTO admin_permissions (role_id, permission) VALUES ($1,$2)', [id, p], c);
+    await audit(req, 'role.permissions_update', { type: 'role', id }, { role: role.name, permissions }, c);
+  });
+  res.json({ ok: true });
+});
+r.delete('/roles/:id', can('roles.write'), async (req, res) => {
+  const id = idParam(req); const role = await one('SELECT * FROM admin_roles WHERE id=$1', [id]);
+  if (!role) throw notFound('Role not found');
+  if (role.is_system) throw forbidden('Built-in roles cannot be deleted', 'SYSTEM_ROLE');
+  if ((await one('SELECT 1 FROM admins WHERE role_id=$1', [id]))) throw conflict('Reassign admins before deleting this role', 'ROLE_IN_USE');
+  await q('DELETE FROM admin_roles WHERE id=$1', [id]);
+  await audit(req, 'role.delete', { type: 'role', id }, { role: role.name }); res.json({ ok: true });
+});
+void HttpError;
+export default r;

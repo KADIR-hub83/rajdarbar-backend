@@ -1,0 +1,292 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { one, q, tx } from '../../db/pool.js';
+import { collection } from '../../db/mongo.js';
+import { randomInt } from 'node:crypto';
+import { conflict, notFound } from '../../lib/errors.js';
+import { emitActivity } from '../../lib/events.js';
+import { idParam, likePattern, offsetOf, paged, pageQ, plainText, Where } from '../../lib/http.js';
+import { can } from '../../middleware/auth.js';
+import { audit } from '../../services/audit.js';
+import { charts, overview, RangeQ, todayCards } from '../../services/analytics.js';
+import { buildReport, REPORT_TYPES, ReportQ, toCsv, toPdf, toXlsx } from '../../services/reports.js';
+import { getSettings, invalidateSettings, SETTING_DEFS } from '../../services/settings.js';
+import { adjustPoints } from './users.js';
+import { invalidate } from '../../lib/cache.js';
+
+const r = Router();
+const tzQ = z.object({ tz: z.string().optional() });
+
+/* Analytics */
+r.get('/analytics/overview', can('analytics.read'), async (req, res) => res.json(await overview(tzQ.parse(req.query).tz)));
+r.get('/analytics/today', can('analytics.read'), async (req, res) => res.json(await todayCards(tzQ.parse(req.query).tz)));
+r.get('/analytics/charts', can('analytics.read'), async (req, res) => res.json(await charts(RangeQ.parse(req.query))));
+
+/* Virtual points - MongoDB */
+r.get('/points/summary', can('points.read'), async (_req, res) => {
+  const ledger = collection('virtual_points_ledger');
+  const accounts = collection('virtual_points_accounts');
+
+  const [agg, accountAgg, ledgerEntries] = await Promise.all([
+    ledger.aggregate([
+      { $group: {
+        _id: null,
+        total_issued: { $sum: { $cond: [{ $in: ['$kind', ['signup_bonus', 'promo', 'coupon', 'admin_award']] }, '$amount', 0] } },
+        total_used: { $sum: { $cond: [{ $eq: ['$kind', 'game_stake'] }, { $multiply: ['$amount', -1] }, 0] } },
+        total_awarded_wins: { $sum: { $cond: [{ $eq: ['$kind', 'game_win'] }, '$amount', 0] } },
+        admin_awarded: { $sum: { $cond: [{ $eq: ['$kind', 'admin_award'] }, '$amount', 0] } },
+        admin_deducted: { $sum: { $cond: [{ $eq: ['$kind', 'admin_deduct'] }, { $multiply: ['$amount', -1] }, 0] } },
+      } },
+    ]).toArray(),
+    accounts.aggregate([
+      { $group: { _id: null, points_in_circulation: { $sum: '$balance' } } },
+    ]).toArray(),
+    ledger.countDocuments(),
+  ]);
+
+  res.json({
+    total_issued: agg[0]?.total_issued ?? 0,
+    total_used: agg[0]?.total_used ?? 0,
+    total_awarded_wins: agg[0]?.total_awarded_wins ?? 0,
+    admin_awarded: agg[0]?.admin_awarded ?? 0,
+    admin_deducted: agg[0]?.admin_deducted ?? 0,
+    points_in_circulation: accountAgg[0]?.points_in_circulation ?? 0,
+    ledger_entries: ledgerEntries,
+  });
+});
+
+r.get('/points/ledger', can('points.read'), async (req, res) => {
+  const p = pageQ.extend({
+    kind: z.string().max(30).optional(),
+    userId: z.coerce.number().int().optional(),
+    search: z.string().max(80).optional(),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  }).parse(req.query);
+
+  const filter: any = {};
+  if (p.kind) filter.kind = p.kind;
+  if (p.userId !== undefined) filter.userId = p.userId;
+
+  if (p.from || p.to) {
+    filter.createdAt = {};
+    if (p.from) filter.createdAt.$gte = new Date(`${p.from}T00:00:00.000Z`);
+    if (p.to) {
+      const end = new Date(`${p.to}T00:00:00.000Z`);
+      end.setUTCDate(end.getUTCDate() + 1);
+      filter.createdAt.$lt = end;
+    }
+  }
+
+  if (p.search) {
+    const escaped = p.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(escaped, 'i');
+    const matchingUsers = await collection('users')
+      .find({ username: rx }, { projection: { id: 1 } })
+      .toArray();
+    const userIds = matchingUsers.map((u: any) => u.id);
+    filter.$or = [
+      { reason: rx },
+      ...(userIds.length ? [{ userId: { $in: userIds } }] : []),
+    ];
+  }
+
+  const ledgers = collection('virtual_points_ledger');
+  const total = await ledgers.countDocuments(filter);
+  const rows = await ledgers.find(filter)
+    .sort({ id: -1 })
+    .skip(offsetOf(p))
+    .limit(p.pageSize)
+    .toArray();
+
+  const userIds = [...new Set(rows.map((x: any) => x.userId))];
+  const adminIds = [...new Set(rows.map((x: any) => x.adminId).filter((x: any) => x != null))];
+
+  const [userDocs, adminDocs] = await Promise.all([
+    collection('users').find(
+      { id: { $in: userIds } },
+      { projection: { id: 1, username: 1 } }
+    ).toArray(),
+    collection('admins').find(
+      { id: { $in: adminIds } },
+      { projection: { id: 1, name: 1 } }
+    ).toArray(),
+  ]);
+
+  const userMap = new Map(userDocs.map((u: any) => [u.id, u.username]));
+  const adminMap = new Map(adminDocs.map((a: any) => [a.id, a.name]));
+
+  res.json(paged(rows.map((x: any) => ({
+    id: x.id,
+    user_id: x.userId,
+    username: userMap.get(x.userId) ?? null,
+    kind: x.kind,
+    amount: x.amount,
+    balance_after: x.balanceAfter,
+    reason: x.reason,
+    created_at: x.createdAt,
+    admin_name: adminMap.get(x.adminId) ?? null,
+  })), total, p));
+});
+
+r.post('/points/adjust', can('points.adjust'), async (req, res) => {
+  const b = z.object({
+    userId: z.number().int().positive(),
+    type: z.enum(['award', 'deduct']),
+    amount: z.number().int().min(1).max(1_000_000),
+    reason: z.string().trim().min(3).max(500),
+  }).parse(req.body);
+  res.status(201).json(await adjustPoints(req, b.userId, b));
+});
+
+/* Coupons */
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const autoCode = () => 'PROMO-' + Array.from({ length: 8 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('');
+const CouponBody = z.object({
+  code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_-]{4,32}$/, '4-32 characters: A-Z, 0-9, _ or -').optional(), description: plainText(1, 200).nullable().optional(),
+  points: z.number().int().min(1).max(100000), expiresAt: z.iso.datetime().nullable().optional(), maxRedemptions: z.number().int().min(1).nullable().optional(), perUserLimit: z.number().int().min(1).max(100).default(1),
+});
+const couponView = `SELECT c.*, CASE WHEN c.expires_at IS NOT NULL AND c.expires_at <= now() THEN 'expired' ELSE c.status END AS effective_status FROM coupons c`;
+r.get('/coupons', can('coupons.read'), async (req, res) => {
+  const p = pageQ.extend({ status: z.enum(['active', 'paused', 'expired']).optional(), search: z.string().max(40).optional() }).parse(req.query);
+  const w = new Where().raw('deleted_at IS NULL').add('code ILIKE ?', p.search && likePattern(p.search));
+  if (p.status === 'expired') w.raw('(expires_at IS NOT NULL AND expires_at <= now())');
+  else if (p.status) { w.raw(`status='${p.status}'`); w.raw('(expires_at IS NULL OR expires_at > now())'); }
+  const total = (await one(`SELECT count(*)::int n FROM coupons ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`SELECT * FROM (${couponView}) c ${w.sql.replaceAll('expires_at', 'c.expires_at')} ORDER BY id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+r.post('/coupons', can('coupons.write'), async (req, res) => {
+  const b = CouponBody.parse(req.body);
+  if (b.expiresAt && new Date(b.expiresAt) <= new Date()) throw conflict('Expiry must be in the future', 'BAD_EXPIRY');
+  let c;
+  for (let i = 0; i < 5 && !c; i++) {
+    try {
+      c = await one(`INSERT INTO coupons (code, description, points, expires_at, max_redemptions, per_user_limit, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [b.code ?? autoCode(), b.description ?? null, b.points, b.expiresAt ?? null, b.maxRedemptions ?? null, b.perUserLimit, req.admin!.id]);
+    } catch (e: any) { if (e.code !== '23505' || b.code) throw e; }
+  }
+  await audit(req, 'coupon.create', { type: 'coupon', id: c.id }, { code: c.code, points: c.points });
+  res.status(201).json(c);
+});
+r.patch('/coupons/:id', can('coupons.write'), async (req, res) => {
+  const id = idParam(req); const b = CouponBody.omit({ code: true }).partial().parse(req.body);
+  const c = await one(`UPDATE coupons SET description=CASE WHEN $2 THEN $3 ELSE description END, points=COALESCE($4,points), expires_at=CASE WHEN $5 THEN $6 ELSE expires_at END,
+      max_redemptions=CASE WHEN $7 THEN $8 ELSE max_redemptions END, per_user_limit=COALESCE($9,per_user_limit) WHERE id=$1 AND deleted_at IS NULL RETURNING *`,
+    [id, 'description' in b, b.description ?? null, b.points ?? null, 'expiresAt' in b, b.expiresAt ?? null, 'maxRedemptions' in b, b.maxRedemptions ?? null, b.perUserLimit ?? null]);
+  if (!c) throw notFound('Coupon not found');
+  await audit(req, 'coupon.edit', { type: 'coupon', id }, b); res.json(c);
+});
+r.post('/coupons/:id/status', can('coupons.write'), async (req, res) => {
+  const id = idParam(req); const { action } = z.object({ action: z.enum(['pause', 'activate']) }).parse(req.body);
+  const c = await one(`UPDATE coupons SET status=$2 WHERE id=$1 AND deleted_at IS NULL RETURNING *`, [id, action === 'pause' ? 'paused' : 'active']);
+  if (!c) throw notFound('Coupon not found');
+  await audit(req, `coupon.${action}`, { type: 'coupon', id }); res.json(c);
+});
+r.delete('/coupons/:id', can('coupons.write'), async (req, res) => {
+  const id = idParam(req);
+  if (!(await one(`UPDATE coupons SET deleted_at=now(), status='paused' WHERE id=$1 AND deleted_at IS NULL RETURNING id`, [id]))) throw notFound('Coupon not found');
+  await audit(req, 'coupon.delete', { type: 'coupon', id }); res.json({ ok: true });
+});
+r.get('/coupons/redemptions', can('coupons.read'), async (req, res) => {
+  const p = pageQ.extend({ couponId: z.coerce.number().int().optional() }).parse(req.query);
+  const w = new Where().add('cr.coupon_id = ?', p.couponId);
+  const total = (await one(`SELECT count(*)::int n FROM coupon_redemptions cr ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`SELECT cr.id, cr.created_at, cr.points, c.code, cr.user_id, u.username FROM coupon_redemptions cr JOIN coupons c ON c.id=cr.coupon_id JOIN users u ON u.id=cr.user_id
+    ${w.sql} ORDER BY cr.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+
+/* Reports */
+r.get('/reports/:type', can('reports.read'), async (req, res) => {
+  const type = z.enum(REPORT_TYPES).parse(req.params.type);
+  const b = ReportQ.parse(req.query);
+  const rep = await buildReport(type, b);
+  const name = `${type}-${new Date().toISOString().slice(0, 10)}`;
+  if (b.format === 'json') {
+    const p = pageQ.parse(req.query);
+    return void res.json({ ...rep, rows: rep.rows.slice(offsetOf(p), offsetOf(p) + p.pageSize), page: p.page, pageSize: p.pageSize, total: rep.rows.length, generatedAt: new Date().toISOString() });
+  }
+  await audit(req, 'report.export', { type: 'report', id: type }, { format: b.format, rows: rep.rows.length, filters: rep.filters });
+  if (b.format === 'csv') return void res.type('text/csv').attachment(`${name}.csv`).send(toCsv(rep));
+  if (b.format === 'xlsx') return void res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').attachment(`${name}.xlsx`).send(await toXlsx(rep));
+  res.type('application/pdf').attachment(`${name}.pdf`).send(await toPdf(rep, req.admin!.name));
+});
+
+/* Notifications */
+r.get('/notifications', can('notifications.write'), async (req, res) => {
+  const p = pageQ.parse(req.query);
+  const total = (await one('SELECT count(*)::int n FROM notifications WHERE deleted_at IS NULL')).n;
+  res.json(paged(await q(`SELECT n.id, n.type, n.title, n.body, n.user_id, u.username, n.expires_at, n.created_at, a.name AS created_by,
+     (SELECT count(*)::int FROM notification_reads nr WHERE nr.notification_id=n.id) AS read_count FROM notifications n LEFT JOIN users u ON u.id=n.user_id LEFT JOIN admins a ON a.id=n.created_by
+     WHERE n.deleted_at IS NULL ORDER BY n.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`), total, p));
+});
+r.post('/notifications', can('notifications.write'), async (req, res) => {
+  const b = z.object({ title: plainText(2, 120), body: plainText(2, 1000), type: z.enum(['announcement', 'system']).default('announcement'), userId: z.number().int().positive().nullable().optional(), expiresAt: z.iso.datetime().nullable().optional() }).parse(req.body);
+  if (b.userId && !(await one('SELECT 1 FROM users WHERE id=$1 AND deleted_at IS NULL', [b.userId]))) throw notFound('User not found');
+  const n = await one(`INSERT INTO notifications (user_id, type, title, body, created_by, expires_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [b.userId ?? null, b.type, b.title, b.body, req.admin!.id, b.expiresAt ?? null]);
+  await audit(req, 'notification.create', { type: 'notification', id: n.id }, { title: b.title, userId: b.userId ?? 'all' });
+  res.status(201).json(n);
+});
+r.delete('/notifications/:id', can('notifications.write'), async (req, res) => {
+  const id = idParam(req);
+  if (!(await one('UPDATE notifications SET deleted_at=now() WHERE id=$1 AND deleted_at IS NULL RETURNING id', [id]))) throw notFound('Notification not found');
+  await audit(req, 'notification.delete', { type: 'notification', id }); res.json({ ok: true });
+});
+
+/* Support tickets */
+r.get('/tickets', can('tickets.read'), async (req, res) => {
+  const p = pageQ.extend({ status: z.enum(['open', 'pending', 'resolved', 'closed']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), search: z.string().max(80).optional() }).parse(req.query);
+  const w = new Where().add('t.status = ?', p.status).add('t.priority = ?', p.priority).add('(t.subject ILIKE ? OR u.username ILIKE ?)', p.search && likePattern(p.search));
+  const total = (await one(`SELECT count(*)::int n FROM support_tickets t JOIN users u ON u.id=t.user_id ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`SELECT t.*, u.username, a.name AS assigned_to FROM support_tickets t JOIN users u ON u.id=t.user_id LEFT JOIN admins a ON a.id=t.assigned_admin_id
+    ${w.sql} ORDER BY t.updated_at DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+r.get('/tickets/:id', can('tickets.read'), async (req, res) => {
+  const t = await one(`SELECT t.*, u.username FROM support_tickets t JOIN users u ON u.id=t.user_id WHERE t.id=$1`, [idParam(req)]);
+  if (!t) throw notFound('Ticket not found');
+  res.json({ ...t, messages: await q(`SELECT m.id, m.author_type, m.body, m.created_at, a.name AS admin_name FROM ticket_messages m LEFT JOIN admins a ON a.id=m.admin_id WHERE m.ticket_id=$1 ORDER BY m.id`, [t.id]) });
+});
+r.post('/tickets/:id/messages', can('tickets.write'), async (req, res) => {
+  const id = idParam(req); const { message } = z.object({ message: plainText(1, 4000) }).parse(req.body);
+  const t = await one('SELECT id, user_id, subject FROM support_tickets WHERE id=$1', [id]);
+  if (!t) throw notFound('Ticket not found');
+  await tx(async (c) => {
+    await q(`INSERT INTO ticket_messages (ticket_id, author_type, admin_id, body) VALUES ($1,'admin',$2,$3)`, [id, req.admin!.id, message], c);
+    await q(`UPDATE support_tickets SET status='pending', assigned_admin_id=COALESCE(assigned_admin_id,$2) WHERE id=$1`, [id, req.admin!.id], c);
+    await q(`INSERT INTO notifications (user_id, type, title, body, created_by) VALUES ($1,'support',$2,'Support replied to your ticket.',$3)`, [t.user_id, `Re: ${t.subject}`.slice(0, 120), req.admin!.id], c);
+  });
+  emitActivity('ticket'); res.status(201).json({ ok: true });
+});
+r.patch('/tickets/:id', can('tickets.write'), async (req, res) => {
+  const id = idParam(req);
+  const b = z.object({ status: z.enum(['open', 'pending', 'resolved', 'closed']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), assignedAdminId: z.number().int().positive().nullable().optional() }).parse(req.body);
+  const t = await one(`UPDATE support_tickets SET status=COALESCE($2,status), priority=COALESCE($3,priority), assigned_admin_id=CASE WHEN $4 THEN $5 ELSE assigned_admin_id END WHERE id=$1 RETURNING *`,
+    [id, b.status ?? null, b.priority ?? null, 'assignedAdminId' in b, b.assignedAdminId ?? null]);
+  if (!t) throw notFound('Ticket not found');
+  await audit(req, 'ticket.update', { type: 'ticket', id }, b); res.json(t);
+});
+
+/* Activity logs */
+r.get('/logs', can('logs.read'), async (req, res) => {
+  const p = pageQ.extend({ adminId: z.coerce.number().int().optional(), action: z.string().max(60).optional(), targetType: z.string().max(30).optional(), targetId: z.string().max(30).optional(),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.query);
+  const w = new Where().add('l.admin_id = ?', p.adminId).add('l.action ILIKE ?', p.action && likePattern(p.action)).add('l.target_type = ?', p.targetType).add('l.target_id = ?', p.targetId)
+    .add('l.created_at >= ?::date', p.from).add('l.created_at < (?::date + 1)', p.to);
+  const total = (await one(`SELECT count(*)::int n FROM admin_activity_logs l ${w.sql}`, w.params)).n;
+  res.json(paged(await q(`SELECT l.*, a.name AS admin_name FROM admin_activity_logs l LEFT JOIN admins a ON a.id=l.admin_id ${w.sql} ORDER BY l.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, w.params), total, p));
+});
+
+/* Settings */
+const GROUPS = Object.fromEntries(Object.entries(SETTING_DEFS).map(([k, v]) => [k, v.group]));
+r.get('/settings', can('settings.read'), async (_req, res) => res.json({ settings: await getSettings(), groups: GROUPS }));
+r.put('/settings', can('settings.write'), async (req, res) => {
+  const shape = Object.fromEntries(Object.entries(SETTING_DEFS).map(([k, v]) => [k, v.schema.optional()]));
+  const b = z.object(shape).strict().parse(req.body);
+  const before = await getSettings();
+  await tx(async (c) => {
+    for (const [k, v] of Object.entries(b)) if (v !== undefined) await q(`INSERT INTO app_settings (key, value, updated_by) VALUES ($1,$2,$3) ON CONFLICT (key) DO UPDATE SET value=$2, updated_by=$3, updated_at=now()`, [k, JSON.stringify(v), req.admin!.id], c);
+    await audit(req, 'settings.update', { type: 'settings', id: 'app' }, { before: Object.fromEntries(Object.keys(b).map((k) => [k, (before as any)[k]])), after: b }, c);
+  });
+  await invalidateSettings(); await invalidate('analytics');
+  res.json({ settings: await getSettings() });
+});
+export default r;

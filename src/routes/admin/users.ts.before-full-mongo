@@ -1,0 +1,227 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { env } from '../../config/env.js';
+import { isUniqueViolation, one, q, tx } from '../../db/pool.js';
+import { collection, nextId, withMongoTransaction } from '../../db/mongo.js';
+import { conflict, HttpError, notFound } from '../../lib/errors.js';
+import { emitActivity } from '../../lib/events.js';
+import { clientIp, idParam, likePattern, offsetOf, paged, pageQ, plainText, Where } from '../../lib/http.js';
+import { can } from '../../middleware/auth.js';
+import { buildReport, toCsv, toPdf, toXlsx } from '../../services/reports.js';
+import { emailSchema, mobileSchema, usernameSchema } from '../../services/auth.js';
+import { channelOf, normalizeTarget, sendOtp } from '../../services/otp.js';
+import { applyPoints } from '../../services/points.js';
+import { revokeAll } from '../../services/sessions.js';
+import { audit } from '../../services/audit.js';
+import { anonymizeUser } from '../me.js';
+
+const r = Router();
+const reason = z.string().trim().min(3, 'A reason of at least 3 characters is required').max(500);
+const SORTS: Record<string, string> = { id: 'u.id', username: 'lower(u.username)', created_at: 'u.created_at', last_active_at: 'u.last_active_at', balance: 'a.balance', status: 'u.status' };
+
+const USER_ROW = `u.id, u.username, u.email, u.mobile, u.status, u.created_at, u.last_active_at, p.full_name, p.avatar_url, a.balance`;
+const USER_FROM = `FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id LEFT JOIN virtual_points_accounts a ON a.user_id=u.id`;
+const ListQ = pageQ.extend({
+  search: z.string().trim().max(100).optional(), status: z.enum(['pending', 'active', 'suspended', 'blocked', 'deleted']).optional(),
+  sort: z.enum(['id', 'username', 'created_at', 'last_active_at', 'balance', 'status']).default('created_at'), dir: z.enum(['asc', 'desc']).default('desc'),
+});
+const listWhere = (b: z.infer<typeof ListQ>) => {
+  const w = new Where();
+  if (b.status !== 'deleted') w.raw('u.deleted_at IS NULL');
+  return w.add('u.status = ?', b.status).add('(u.username ILIKE ? OR u.email ILIKE ? OR u.mobile ILIKE ? OR p.full_name ILIKE ? OR u.id::text = ?)', b.search ? likePattern(b.search) : undefined);
+};
+
+r.get('/', can('users.read'), async (req, res) => {
+  const b = ListQ.parse(req.query);
+  const w = listWhere(b);
+  if (b.search) w.params[w.params.length - 1] = likePattern(b.search);
+  const sql = w.sql.replace(/u\.id::text = \$(\d+)/, `u.id::text = '${b.search?.replace(/\D/g, '') || '-1'}'`);
+  const total = (await one(`SELECT count(*)::int n ${USER_FROM} ${sql}`, w.params)).n;
+  const items = await q(`SELECT ${USER_ROW} ${USER_FROM} ${sql} ORDER BY ${SORTS[b.sort]} ${b.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, u.id DESC LIMIT ${b.pageSize} OFFSET ${offsetOf(b)}`, w.params);
+  res.json(paged(items, total, b));
+});
+
+r.get('/export', can('users.read'), async (req, res) => {
+  const b = z.object({ format: z.enum(['csv', 'xlsx', 'pdf']).default('csv'), search: z.string().optional(), status: z.string().optional() }).parse(req.query);
+  const rep = await buildReport('registrations', { range: 'custom', from: '2000-01-01', to: new Date().toISOString().slice(0, 10), tz: env.APP_TIMEZONE, search: b.search, status: b.status, format: b.format }, { wide: true });
+  await audit(req, 'users.export', undefined, { format: b.format, rows: rep.rows.length });
+  const name = `users-${new Date().toISOString().slice(0, 10)}`;
+  if (b.format === 'csv') return void res.type('text/csv').attachment(`${name}.csv`).send(toCsv(rep));
+  if (b.format === 'xlsx') return void res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet').attachment(`${name}.xlsx`).send(await toXlsx(rep));
+  res.type('application/pdf').attachment(`${name}.pdf`).send(await toPdf(rep, req.admin!.name));
+});
+
+r.get('/:id', can('users.read'), async (req, res) => {
+  const id = idParam(req);
+  const u = await one(`SELECT u.id, u.username, u.email, u.mobile, u.email_verified_at, u.mobile_verified_at, u.status, u.status_reason, u.created_at, u.last_login_at, u.last_active_at, u.deleted_at,
+      p.full_name, p.avatar_url, p.preferences->'privacy' AS privacy, a.balance ${USER_FROM} WHERE u.id=$1`, [id]);
+  if (!u) throw notFound('User not found');
+  const [totals, byKind, usage, logins, sessions, preds, games] = await Promise.all([
+    one(`SELECT COALESCE(sum(amount) FILTER (WHERE amount>0),0)::int AS received, COALESCE(-sum(amount) FILTER (WHERE kind='game_stake'),0)::int AS used,
+         COALESCE(sum(amount) FILTER (WHERE kind='game_win'),0)::int AS awarded FROM virtual_points_ledger WHERE user_id=$1`, [id]),
+    q(`SELECT kind, sum(amount)::int AS total, count(*)::int AS entries FROM virtual_points_ledger WHERE user_id=$1 GROUP BY kind ORDER BY kind`, [id]),
+    one(`SELECT COALESCE(sum(seconds),0)::int AS total_seconds, count(*)::int AS days_active FROM user_activity_days WHERE user_id=$1`, [id]),
+    q(`SELECT id, success, failure_reason, ip, device_info, user_agent, approx_location, created_at FROM login_history WHERE user_id=$1 ORDER BY id DESC LIMIT 20`, [id]),
+    q(`SELECT id, device_info, user_agent, ip, created_at, last_seen_at, usage_seconds, revoked_at, (revoked_at IS NULL AND expires_at > now()) AS active FROM user_sessions WHERE user_id=$1 ORDER BY created_at DESC LIMIT 20`, [id]),
+    q(`SELECT p.id, 'PRD-' || lpad(p.id::text,8,'0') AS prediction_code, g.name AS game_name, p.type, p.choice, p.points_staked, p.status, r.outcome, r.points_awarded, p.created_at
+       FROM predictions p JOIN games g ON g.id=p.game_id LEFT JOIN prediction_results r ON r.prediction_id=p.id WHERE p.user_id=$1 ORDER BY p.id DESC LIMIT 20`, [id]),
+    q(`SELECT g.id AS game_id, g.name, count(*)::int AS predictions, sum(p.points_staked)::int AS points_staked, max(p.created_at) AS last_played
+       FROM predictions p JOIN games g ON g.id=p.game_id WHERE p.user_id=$1 GROUP BY g.id ORDER BY predictions DESC`, [id]),
+  ]);
+  const consent = u.privacy?.location_consent === true;
+  res.json({
+    user: { ...u, privacy: undefined }, points: { balance: u.balance, ...totals, byKind },
+    usage: { totalSeconds: usage.total_seconds, daysActive: usage.days_active },
+    logins: logins.map((l) => ({ ...l, approx_location: consent ? l.approx_location : null })), locationConsent: consent,
+    sessions, predictions: preds, gameActivity: games,
+  });
+});
+
+r.patch('/:id', can('users.write'), async (req, res) => {
+  const id = idParam(req);
+  const b = z.object({ fullName: plainText(1, 80).nullable().optional(), username: usernameSchema.optional(), email: emailSchema.nullable().optional(), mobile: mobileSchema.nullable().optional(), reason }).parse(req.body);
+  const before = await one('SELECT username, email, mobile FROM users WHERE id=$1 AND deleted_at IS NULL', [id]);
+  if (!before) throw notFound('User not found');
+  const email = b.email === undefined ? before.email : b.email, mobile = b.mobile === undefined ? before.mobile : b.mobile;
+  if (!email && !mobile) throw new HttpError(400, 'CONTACT_REQUIRED', 'A user needs an email or a mobile number');
+  try {
+    await tx(async (c) => {
+      await q(`UPDATE users SET username=COALESCE($2, username), email=$3, mobile=$4,
+        email_verified_at = CASE WHEN $3 IS DISTINCT FROM email THEN NULL ELSE email_verified_at END,
+        mobile_verified_at = CASE WHEN $4 IS DISTINCT FROM mobile THEN NULL ELSE mobile_verified_at END WHERE id=$1`, [id, b.username ?? null, email, mobile], c);
+      if ('fullName' in b) await q('UPDATE user_profiles SET full_name=$2 WHERE user_id=$1', [id, b.fullName ?? null], c);
+      await audit(req, 'user.edit', { type: 'user', id }, { reason: b.reason, before, after: { username: b.username ?? before.username, email, mobile } }, c);
+    });
+  } catch (e) { if (isUniqueViolation(e)) throw conflict('Username, email or mobile already in use', 'DUPLICATE'); throw e; }
+  res.json({ ok: true });
+});
+
+const TRANSITIONS: Record<string, { from: string[]; to: string; perm: string }> = {
+  suspend: { from: ['active'], to: 'suspended', perm: 'users.status' }, reactivate: { from: ['suspended'], to: 'active', perm: 'users.status' },
+  block: { from: ['active', 'suspended'], to: 'blocked', perm: 'users.status' }, unblock: { from: ['blocked'], to: 'active', perm: 'users.status' },
+};
+r.post('/:id/status', can('users.status'), async (req, res) => {
+  const id = idParam(req);
+  const b = z.object({ action: z.enum(['suspend', 'reactivate', 'block', 'unblock']), reason }).parse(req.body);
+  const t = TRANSITIONS[b.action];
+  await tx(async (c) => {
+    const u = await one('SELECT status FROM users WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [id], c);
+    if (!u) throw notFound('User not found');
+    if (!t.from.includes(u.status)) throw conflict(`Cannot ${b.action} a user who is ${u.status}`, 'INVALID_TRANSITION');
+    await q('UPDATE users SET status=$2, status_reason=$3 WHERE id=$1', [id, t.to, b.reason], c);
+    if (t.to !== 'active') await q('UPDATE user_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL', [id], c);
+    await audit(req, `user.${b.action}`, { type: 'user', id }, { reason: b.reason, from: u.status, to: t.to }, c);
+  });
+  res.json({ ok: true, status: t.to });
+});
+
+r.delete('/:id', can('users.delete'), async (req, res) => {
+  const id = idParam(req);
+  const { reason: why } = z.object({ reason }).parse(req.body);
+  const u = await one('SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL', [id]);
+  if (!u) throw notFound('User not found');
+  await anonymizeUser(id);
+  await audit(req, 'user.delete', { type: 'user', id }, { reason: why });
+  res.json({ ok: true });
+});
+
+// Admin never sees or sets a password: a one-time code is sent to the user's own verified contact.
+r.post('/:id/reset-password', can('users.write'), async (req, res) => {
+  const id = idParam(req);
+  const u = await one('SELECT email, mobile, email_verified_at, mobile_verified_at FROM users WHERE id=$1 AND deleted_at IS NULL', [id]);
+  if (!u) throw notFound('User not found');
+  const target = u.email_verified_at ? u.email : u.mobile_verified_at ? u.mobile : null;
+  if (!target) throw conflict('The user has no verified contact to send a reset code to', 'NO_VERIFIED_CONTACT');
+  await sendOtp(id, normalizeTarget(target), 'reset_password');
+  await revokeAll('user', id);
+  await audit(req, 'user.reset_password_initiated', { type: 'user', id }, { channel: channelOf(target) });
+  res.json({ ok: true, channel: channelOf(target) });
+});
+
+const Adjust = z.object({ type: z.enum(['award', 'deduct']), amount: z.number().int().min(1).max(1_000_000), reason });
+export async function adjustPoints(req: any, userId: number, b: z.infer<typeof Adjust>) {
+  const entry = await withMongoTransaction(async (session) => {
+    const user = await collection('users').findOne(
+      { id: userId, deletedAt: null },
+      { session }
+    );
+
+    if (!user) throw notFound('User not found');
+
+    const e = await applyPoints(session, {
+      userId,
+      kind: b.type === 'award' ? 'admin_award' : 'admin_deduct',
+      amount: b.type === 'award' ? b.amount : -b.amount,
+      reason: b.reason,
+      adminId: req.admin.id,
+      refType: 'admin',
+      refId: req.admin.id,
+    });
+
+    const now = new Date();
+
+    await collection('notifications').insertOne({
+      id: await nextId('notifications'),
+      userId,
+      type: 'points',
+      title: b.type === 'award' ? 'Points awarded' : 'Points adjusted',
+      body: `${b.type === 'award' ? '+' : '-'}${b.amount} virtual points. Reason: ${b.reason}`,
+      createdBy: req.admin.id,
+      expiresAt: null,
+      createdAt: now,
+      deletedAt: null,
+    }, { session });
+
+    await collection('admin_activity_logs').insertOne({
+      id: await nextId('admin_activity_logs'),
+      adminId: req.admin.id,
+      action: b.type === 'award' ? 'points.award' : 'points.deduct',
+      targetType: 'user',
+      targetId: String(userId),
+      details: {
+        amount: b.amount,
+        reason: b.reason,
+        ledgerId: e.id,
+      },
+      ip: clientIp(req),
+      createdAt: now,
+    }, { session });
+
+    return e;
+  });
+
+  emitActivity('points');
+  return entry;
+}
+r.post('/:id/points', can('points.adjust'), async (req, res) => res.status(201).json(await adjustPoints(req, idParam(req), Adjust.parse(req.body))));
+
+r.get('/:id/ledger', can('points.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const total = (await one('SELECT count(*)::int n FROM virtual_points_ledger WHERE user_id=$1', [id])).n;
+  res.json(paged(await q(`SELECT l.id, l.kind, l.amount, l.balance_after, l.reason, l.created_at, a.name AS admin_name FROM virtual_points_ledger l LEFT JOIN admins a ON a.id=l.admin_id
+                          WHERE l.user_id=$1 ORDER BY l.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+r.get('/:id/predictions', can('predictions.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const total = (await one('SELECT count(*)::int n FROM predictions WHERE user_id=$1', [id])).n;
+  res.json(paged(await q(`SELECT p.id, 'PRD-' || lpad(p.id::text,8,'0') AS prediction_code, g.name AS game_name, p.type, p.choice, p.points_staked, p.status, r.outcome, r.points_awarded, r.result_number, p.created_at
+    FROM predictions p JOIN games g ON g.id=p.game_id LEFT JOIN prediction_results r ON r.prediction_id=p.id WHERE p.user_id=$1 ORDER BY p.id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+r.get('/:id/logins', can('users.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const total = (await one('SELECT count(*)::int n FROM login_history WHERE user_id=$1', [id])).n;
+  res.json(paged(await q(`SELECT id, success, failure_reason, ip, device_info, user_agent, created_at FROM login_history WHERE user_id=$1 ORDER BY id DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+/** Unified timeline: logins, predictions, point movements, admin actions on this user. */
+r.get('/:id/activity', can('users.read'), async (req, res) => {
+  const p = pageQ.parse(req.query); const id = idParam(req);
+  const base = `SELECT * FROM (
+    SELECT created_at, 'login' AS kind, CASE WHEN success THEN 'Signed in' ELSE 'Failed sign-in: ' || COALESCE(failure_reason,'') END AS summary FROM login_history WHERE user_id=$1
+    UNION ALL SELECT created_at, 'prediction', 'Prediction PRD-' || lpad(id::text,8,'0') || ' (' || points_staked || ' pts)' FROM predictions WHERE user_id=$1
+    UNION ALL SELECT created_at, 'points', kind || ' ' || amount || COALESCE(' - ' || reason,'') FROM virtual_points_ledger WHERE user_id=$1
+    UNION ALL SELECT created_at, 'admin', action FROM admin_activity_logs WHERE target_type='user' AND target_id=($1::bigint)::text) t`;
+  const total = (await one(`SELECT count(*)::int n FROM (${base}) c`, [String(id)])).n;
+  res.json(paged(await q(`${base} ORDER BY created_at DESC LIMIT ${p.pageSize} OFFSET ${offsetOf(p)}`, [id]), total, p));
+});
+
+export default r;

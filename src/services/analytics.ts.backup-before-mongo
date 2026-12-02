@@ -1,0 +1,110 @@
+import { z } from 'zod';
+import { env } from '../config/env.js';
+import { one, q } from '../db/pool.js';
+import { cached } from '../lib/cache.js';
+import { badRequest } from '../lib/errors.js';
+
+const validTz = (tz: string) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } };
+const ymd = (d: Date) => d.toISOString().slice(0, 10);
+export const todayIn = (tz: string) => new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
+const shift = (day: string, n: number) => { const d = new Date(day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return ymd(d); };
+
+export const RangeQ = z.object({
+  range: z.enum(['today', 'yesterday', '7d', '30d', 'custom']).default('7d'),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  tz: z.string().default(env.APP_TIMEZONE),
+});
+export function resolveRange(input: z.infer<typeof RangeQ>, wide = false) {
+  if (!validTz(input.tz)) throw badRequest('Unknown timezone', 'BAD_TZ');
+  const today = todayIn(input.tz);
+  let from = today, to = today;
+  if (input.range === 'yesterday') from = to = shift(today, -1);
+  else if (input.range === '7d') from = shift(today, -6);
+  else if (input.range === '30d') from = shift(today, -29);
+  else if (input.range === 'custom') {
+    if (!input.from || !input.to) throw badRequest('Custom range needs from and to', 'RANGE_REQUIRED');
+    from = input.from; to = input.to;
+  }
+  if (from > to) throw badRequest('from must not be after to', 'BAD_RANGE');
+  if (!wide && (Date.parse(to) - Date.parse(from)) / 86400000 > 366) throw badRequest('Range cannot exceed 366 days', 'RANGE_TOO_LARGE');
+  return { from, to, tz: input.tz, today };
+}
+/** SQL predicate: column within [$from, $to] calendar days in timezone $tz (params $1,$2,$3). */
+export const inRange = (col: string) => `${col} >= ($1::date)::timestamp AT TIME ZONE $3 AND ${col} < ($2::date + 1)::timestamp AT TIME ZONE $3`;
+const days = `SELECT generate_series($1::date, $2::date, '1 day')::date AS day`;
+const localDay = (col: string) => `(${col} AT TIME ZONE $3)::date`;
+const GRANT = `('signup_bonus','promo','coupon','admin_award')`;
+
+export async function overview(tz = env.APP_TIMEZONE) {
+  if (!validTz(tz)) throw badRequest('Unknown timezone', 'BAD_TZ');
+  return cached(`analytics:overview:${tz}`, 5, async () => {
+    const day = (col: string) => `(${col} AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date`;
+    const r = await one(`SELECT
+      (SELECT count(*) FROM users WHERE deleted_at IS NULL)::int AS total_users,
+      (SELECT count(*) FROM users WHERE deleted_at IS NULL AND ${day('created_at')})::int AS new_users_today,
+      (SELECT count(*) FROM user_activity_days WHERE day = (now() AT TIME ZONE $1)::date)::int AS active_users_today,
+      (SELECT count(*) FROM users WHERE status='active')::int AS total_active_users,
+      (SELECT count(*) FROM predictions WHERE ${day('created_at')})::int AS activity_today,
+      (SELECT COALESCE(sum(amount),0) FROM virtual_points_ledger WHERE kind IN ${GRANT} AND ${day('created_at')})::int AS points_issued_today,
+      (SELECT COALESCE(-sum(amount),0) FROM virtual_points_ledger WHERE kind='game_stake' AND ${day('created_at')})::int AS points_used_today,
+      (SELECT COALESCE(sum(amount),0) FROM virtual_points_ledger WHERE kind='game_win' AND ${day('created_at')})::int AS points_awarded_today,
+      (SELECT count(*) FROM predictions)::int AS total_predictions,
+      (SELECT count(*) FROM prediction_results WHERE outcome='won')::int AS successful_predictions,
+      (SELECT count(*) FROM prediction_results WHERE outcome='lost')::int AS failed_predictions,
+      (SELECT count(*) FROM predictions WHERE status='pending')::int AS pending_predictions,
+      (SELECT COALESCE(sum(amount),0) FROM virtual_points_ledger WHERE kind IN ${GRANT})::int AS total_points_issued,
+      (SELECT COALESCE(-sum(amount),0) FROM virtual_points_ledger WHERE kind='game_stake')::int AS total_points_used,
+      (SELECT count(*) FROM support_tickets WHERE status IN ('open','pending'))::int AS open_tickets`, [tz]);
+    return { ...r, generatedAt: new Date().toISOString(), timezone: tz };
+  });
+}
+
+export async function charts(input: z.infer<typeof RangeQ>) {
+  const { from, to, tz } = resolveRange(input);
+  return cached(`analytics:charts:${from}:${to}:${tz}`, 15, async () => {
+    const P = [from, to, tz];
+    const [registrations, growth, dailyPredictions, gameActivity, issued, used, weekly, monthly] = await Promise.all([
+      q(`WITH d AS (${days}) SELECT d.day::text AS date, count(u.id)::int AS value FROM d LEFT JOIN users u ON ${localDay('u.created_at')} = d.day
+         GROUP BY d.day ORDER BY d.day`, P),
+      q(`WITH d AS (${days}) SELECT d.day::text AS date,
+           (SELECT count(*) FROM users u WHERE ${localDay('u.created_at')} <= d.day)::int AS value FROM d ORDER BY d.day`, P),
+      q(`WITH d AS (${days}) SELECT d.day::text AS date, count(p.id)::int AS total,
+           count(r.id) FILTER (WHERE r.outcome='won')::int AS won, count(r.id) FILTER (WHERE r.outcome='lost')::int AS lost
+         FROM d LEFT JOIN predictions p ON ${localDay('p.created_at')} = d.day LEFT JOIN prediction_results r ON r.prediction_id=p.id GROUP BY d.day ORDER BY d.day`, P),
+      q(`SELECT g.id AS game_id, g.name, count(p.id)::int AS predictions, count(DISTINCT p.user_id)::int AS players, COALESCE(sum(p.points_staked),0)::int AS points_staked
+         FROM games g LEFT JOIN predictions p ON p.game_id=g.id AND ${inRange('p.created_at')} WHERE g.deleted_at IS NULL GROUP BY g.id ORDER BY predictions DESC, g.name`, P),
+      q(`WITH d AS (${days}) SELECT d.day::text AS date, COALESCE(sum(l.amount),0)::int AS value FROM d
+         LEFT JOIN virtual_points_ledger l ON ${localDay('l.created_at')} = d.day AND l.kind IN ${GRANT} GROUP BY d.day ORDER BY d.day`, P),
+      q(`WITH d AS (${days}) SELECT d.day::text AS date, COALESCE(-sum(l.amount),0)::int AS value FROM d
+         LEFT JOIN virtual_points_ledger l ON ${localDay('l.created_at')} = d.day AND l.kind='game_stake' GROUP BY d.day ORDER BY d.day`, P),
+      q(`SELECT date_trunc('week', a.day)::date::text AS week_start, count(DISTINCT a.user_id)::int AS value FROM user_activity_days a
+         WHERE a.day BETWEEN date_trunc('week', $1::date)::date AND $2::date AND $3::text IS NOT NULL GROUP BY 1 ORDER BY 1`, P),
+      q(`SELECT date_trunc('month', a.day)::date::text AS month_start, count(DISTINCT a.user_id)::int AS value FROM user_activity_days a
+         WHERE a.day BETWEEN date_trunc('month', $1::date)::date AND $2::date AND $3::text IS NOT NULL GROUP BY 1 ORDER BY 1`, P),
+    ]);
+    return { range: { from, to, tz }, dailyRegistrations: registrations, userGrowth: growth, dailyPredictions, gameActivity, pointsIssued: issued, pointsUsed: used, weeklyActiveUsers: weekly, monthlyActiveUsers: monthly };
+  });
+}
+
+/** Data for the two auto-sliding cards: hourly distribution for today. */
+export async function todayCards(tz = env.APP_TIMEZONE) {
+  if (!validTz(tz)) throw badRequest('Unknown timezone', 'BAD_TZ');
+  return cached(`analytics:today:${tz}`, 5, async () => {
+    const hours = `SELECT generate_series(0,23) AS h`;
+    const [activity, regs] = await Promise.all([
+      q(`WITH h AS (${hours}), ev AS (
+           SELECT user_id, created_at FROM login_history WHERE success AND user_id IS NOT NULL
+           UNION ALL SELECT user_id, created_at FROM predictions)
+         SELECT h.h AS hour, count(DISTINCT ev.user_id)::int AS value FROM h
+         LEFT JOIN ev ON (ev.created_at AT TIME ZONE $1)::date=(now() AT TIME ZONE $1)::date AND extract(hour FROM ev.created_at AT TIME ZONE $1)=h.h GROUP BY h.h ORDER BY h.h`, [tz]),
+      q(`WITH h AS (${hours}) SELECT h.h AS hour, count(u.id)::int AS value FROM h
+         LEFT JOIN users u ON (u.created_at AT TIME ZONE $1)::date=(now() AT TIME ZONE $1)::date AND extract(hour FROM u.created_at AT TIME ZONE $1)=h.h GROUP BY h.h ORDER BY h.h`, [tz]),
+    ]);
+    const o = await overview(tz);
+    return {
+      userActivity: { total: o.active_users_today, byHour: activity },
+      newRegistrations: { total: o.new_users_today, byHour: regs },
+    };
+  });
+}

@@ -1,0 +1,47 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { one, q } from '../../db/pool.js';
+import { hashPassword, verifyPassword } from '../../lib/crypto.js';
+import { HttpError } from '../../lib/errors.js';
+import { plainText } from '../../lib/http.js';
+import { requireAdmin } from '../../middleware/auth.js';
+import { authLimiter } from '../../middleware/limits.js';
+import { loginAdmin, passwordSchema } from '../../services/auth.js';
+import { revokeAll, revokeSession, rotateSession } from '../../services/sessions.js';
+import { audit } from '../../services/audit.js';
+
+export const adminAuthPublic = Router();
+adminAuthPublic.post('/login', authLimiter, async (req, res) => {
+  const b = z.object({ email: z.string().trim().min(3).max(254), password: z.string().min(1).max(128) }).parse(req.body);
+  res.json(await loginAdmin(req, b.email, b.password));
+});
+adminAuthPublic.post('/refresh', authLimiter, async (req, res) => {
+  const { refreshToken } = z.object({ refreshToken: z.string().min(10).max(200) }).parse(req.body);
+  const t = await rotateSession('admin', refreshToken);
+  res.json({ accessToken: t.accessToken, refreshToken: t.refreshToken, expiresIn: t.expiresIn });
+});
+
+export const adminAuthPrivate = Router();
+adminAuthPrivate.use(requireAdmin);
+const me = (req: any) => ({ id: req.admin.id, name: req.admin.name, email: req.admin.email, role: req.admin.role, permissions: req.admin.permissions, mustChangePassword: !!req.mustChangePassword });
+adminAuthPrivate.get('/me', async (req, res) => res.json(me(req)));
+adminAuthPrivate.patch('/me', async (req, res) => {
+  const { name } = z.object({ name: plainText(2, 80) }).parse(req.body);
+  await q('UPDATE admins SET name=$2 WHERE id=$1', [req.admin!.id, name]);
+  req.admin!.name = name;
+  res.json(me(req));
+});
+adminAuthPrivate.post('/change-password', async (req, res) => {
+  const b = z.object({ currentPassword: z.string().min(1), newPassword: z.string().min(10).max(128).refine((p) => /[A-Za-z]/.test(p) && /\d/.test(p), 'Needs a letter and a number') }).parse(req.body);
+  const a = await one('SELECT password_hash FROM admins WHERE id=$1', [req.admin!.id]);
+  if (!(await verifyPassword(b.currentPassword, a.password_hash))) throw new HttpError(400, 'WRONG_PASSWORD', 'Current password is incorrect');
+  await q('UPDATE admins SET password_hash=$2, must_change_password=false WHERE id=$1', [req.admin!.id, await hashPassword(b.newPassword)]);
+  await revokeAll('admin', req.admin!.id, req.admin!.sid);
+  await audit(req, 'admin.password_changed', { type: 'admin', id: req.admin!.id });
+  res.json({ ok: true });
+});
+adminAuthPrivate.post('/logout', async (req, res) => { await revokeSession(req.admin!.sid); res.json({ ok: true }); });
+adminAuthPrivate.post('/logout-all', async (req, res) => { await revokeAll('admin', req.admin!.id); res.json({ ok: true }); });
+adminAuthPrivate.get('/login-history', async (req, res) => res.json({ items: await q(
+  `SELECT id, success, failure_reason, ip, user_agent, created_at FROM login_history WHERE admin_id=$1 ORDER BY id DESC LIMIT 50`, [req.admin!.id]) }));
+void passwordSchema;
