@@ -42,7 +42,7 @@ const healthCheck = (_req: any, res: any) => {
 };
 
 app.get('/', healthCheck);
-app.get('/health', healthCheck);
+// app.get('/health', healthCheck);
 
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
