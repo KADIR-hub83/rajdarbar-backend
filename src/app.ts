@@ -45,7 +45,10 @@ app.get('/', healthCheck);
 // app.get('/health', healthCheck);
 
   app.disable('x-powered-by');
-  app.set('trust proxy', env.TRUST_PROXY);
+app.set(
+  'trust proxy',
+  env.NODE_ENV === 'production' ? 1 : env.TRUST_PROXY
+);
   app.use(helmet());
   const origins = env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
   app.use(cors({ origin: origins.length ? origins : env.NODE_ENV === 'production' ? false : true, credentials: false, maxAge: 600 }));
