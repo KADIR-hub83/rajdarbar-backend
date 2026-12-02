@@ -27,6 +27,23 @@ import adminSubscriptions from './routes/admin/subscriptions.js';
 
 export function createApp() {
   const app = express();
+
+const healthCheck = (_req: any, res: any) => {
+  return res.status(200).json({
+    ok: true,
+    success: true,
+    message: 'RajDarbar Backend is running',
+    status: 'online',
+    service: 'rajdarbar-backend',
+    environment: process.env.NODE_ENV || 'development',
+    timestamp: new Date().toISOString(),
+    uptime: Math.floor(process.uptime()),
+  });
+};
+
+app.get('/', healthCheck);
+app.get('/health', healthCheck);
+
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
