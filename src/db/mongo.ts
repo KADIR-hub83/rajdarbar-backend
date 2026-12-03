@@ -176,6 +176,10 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
   await db.collection('predictions').createIndex({ roundId: 1 });
   await db.collection('predictions').createIndex({ gameId: 1, createdAt: -1 });
 
+  // Analytics: prediction date-range queries and pending status counts.
+  await db.collection('predictions').createIndex({ createdAt: -1 });
+  await db.collection('predictions').createIndex({ status: 1, createdAt: -1 });
+
   // Guarantee one result record per prediction.
   await db.collection('prediction_results').createIndex(
     { predictionId: 1 },
@@ -185,6 +189,9 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
   await db.collection('prediction_results').createIndex(
     { createdAt: -1 }
   );
+
+  // Analytics: won/lost outcome counts.
+  await db.collection('prediction_results').createIndex({ outcome: 1 });
 
   // Coupons
   await db.collection('coupons').createIndex(
@@ -223,6 +230,13 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
     { userId: 1, createdAt: -1 }
   );
 
+  // Analytics: successful user activity grouped by hour.
+  await db.collection('login_history').createIndex({
+    success: 1,
+    createdAt: -1,
+    userId: 1,
+  });
+
   await db.collection('login_history').createIndex(
     { adminId: 1, createdAt: -1 }
   );
@@ -235,6 +249,12 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
     { userId: 1, day: 1 },
     { unique: true }
   );
+
+  // Analytics: date-range activity reports grouped by user.
+  await db.collection('user_activity_days').createIndex({ day: 1, userId: 1 });
+
+  // Support dashboard: open and pending ticket counts.
+  await db.collection('support_tickets').createIndex({ status: 1 });
 
   // Settings
   await db.collection('app_settings').createIndex(

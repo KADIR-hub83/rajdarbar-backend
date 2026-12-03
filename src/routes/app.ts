@@ -6,7 +6,7 @@ import { conflict, notFound } from '../lib/errors.js';
 import { idParam, offsetOf, paged, pageQ, plainText } from '../lib/http.js';
 import { emitActivity } from '../lib/events.js';
 import { redeemLimiter } from '../middleware/limits.js';
-import { FAIRNESS, placePrediction, withDefaults } from '../services/games.js';
+import { FAIRNESS, openRoundIfNeeded, placePrediction, withDefaults } from '../services/games.js';
 import { applyPoints } from '../services/points.js';
 import { touchActivity } from '../services/sessions.js';
 import { accountView } from './me.js';
@@ -352,6 +352,9 @@ r.get('/games/:id', async (req, res) => {
     status: { $in: ['active', 'paused'] },
   });
   if (!g) throw notFound('Game not found');
+
+  // Ensure an open round exists when the game is active and within its configured window.
+  await openRoundIfNeeded(id);
 
   const [category, open, past] = await Promise.all([
     g.categoryId ? collection('game_categories').findOne({ id: g.categoryId }) : null,

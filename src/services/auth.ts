@@ -104,19 +104,27 @@ export async function signup(b: z.infer<typeof SignupBody>) {
   }
 
   // Send OTPs only after the account transaction commits.
-  for (const target of [user.email, user.mobile].filter(Boolean)) {
-    await sendOtp(userId, target!, 'verify_signup');
+  // Send signup OTP only to the user's mobile number.
+  if (!user.mobile) {
+    throw new HttpError(
+      400,
+      'MOBILE_REQUIRED',
+      'A mobile number is required for verification'
+    );
   }
 
+  await sendOtp(userId, user.mobile, 'verify_signup');
   emitActivity('user.registered');
 
-  return {
-    userId,
-    verificationSentTo: [user.email, user.mobile].filter(Boolean).map((target) => ({
-      channel: channelOf(target!),
-      target: maskTarget(target!),
-    })),
-  };
+return {
+  userId,
+  verificationSentTo: [
+    {
+      channel: 'sms',
+      target: maskTarget(user.mobile!),
+    },
+  ],
+};
 }
 
 export async function findUserByIdentifier(identifier: string) {

@@ -223,7 +223,7 @@ export async function charts(input: z.infer<typeof RangeQ>) {
       ]).toArray(),
 
       collection('users').aggregate([
-        { $match: { deletedAt: null, createdAt: { $lt: end } } },
+        { $match: { deletedAt: null, createdAt: { $lt: start } } },
         { $group: { _id: null, value: { $sum: 1 } } },
       ]).toArray(),
 
@@ -275,19 +275,12 @@ export async function charts(input: z.infer<typeof RangeQ>) {
 
     const dailyRegistrations = days.map(date => ({ date, value: regMap.get(date) ?? 0 }));
 
+    // Calculate cumulative user growth from one baseline query and daily registration counts.
     let running = Number(growthAgg[0]?.value ?? 0);
-    const userGrowth = days.map(date => {
-      const n = regMap.get(date) ?? 0;
-      running = date === from ? running : running;
+    const finalUserGrowth = days.map(date => {
+      running += regMap.get(date) ?? 0;
       return { date, value: running };
     });
-
-    // Cumulative user counts at the end of each day in the selected range.
-    const growthDates = days.map(day => dayBounds(day, tz).end);
-    const growthCounts = await Promise.all(growthDates.map(bound =>
-      count('users', { deletedAt: null, createdAt: { $lt: bound } })
-    ));
-    const finalUserGrowth = days.map((date, i) => ({ date, value: growthCounts[i] }));
 
     const dailyPredictions = days.map(date => {
       const row = predMap.get(date);

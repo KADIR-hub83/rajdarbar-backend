@@ -26,30 +26,10 @@ const Schema = z.object({
   BCRYPT_COST: z.coerce.number().min(4).max(15).default(12),
   APP_TIMEZONE: z.string().default('UTC'),
 
-  OTP_PROVIDER: z.enum(['console', 'live']).default('console'),
-  SMTP_URL: z.string().optional(),
-  MAIL_FROM: z.string().optional(),
-
-  TWILIO_ACCOUNT_SID: z.string().optional(),
-  TWILIO_AUTH_TOKEN: z.string().optional(),
-  TWILIO_FROM: z.string().optional(),
-
-  OTP_SENDER_NUMBER: z.preprocess(
-  (value) => value === '' ? undefined : value,
-  z.string()
-    .trim()
-    .regex(/^\+[1-9]\d{7,14}$/, 'OTP_SENDER_NUMBER must be in E.164 format')
-    .optional()
-),
-
-  OTP_DEFAULT_CHANNEL: z.enum(['sms', 'whatsapp', 'auto']).default('auto'),
-  OTP_DEFAULT_COUNTRY_CODE: z.string()
-    .trim()
-    .regex(/^\+\d{1,3}$/)
-    .default('+91'),
-
-  OTP_ALLOWED_COUNTRY_CODES: z.string().default('+91'),
-  TWILIO_WHATSAPP_CONTENT_SID: z.string().optional(),
+  // Android SMS Gateway only
+  OTP_PROVIDER: z.literal('android').default('android'),
+  SMS_GATEWAY_BASE_URL: z.string().url().optional(),
+  SMS_GATEWAY_API_KEY: z.string().optional(),
 
   SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
     MARKETS_SCRAPER_ENABLED: z.enum(['true', 'false']).default('true'),
@@ -72,18 +52,14 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
-if (env.NODE_ENV === 'production' && env.OTP_PROVIDER === 'console') {
+if (
+  env.NODE_ENV === 'production' &&
+  (!env.SMS_GATEWAY_BASE_URL || !env.SMS_GATEWAY_API_KEY)
+) {
   console.error(
-    'OTP_PROVIDER=console is not allowed in production. Configure live OTP delivery.'
+    'Android SMS Gateway is required in production. Configure SMS_GATEWAY_BASE_URL and SMS_GATEWAY_API_KEY.'
   );
   process.exit(1);
-}
-
-if (
-  env.OTP_PROVIDER === 'live' &&
-  !(env.OTP_SENDER_NUMBER || env.TWILIO_FROM)
-) {
-  console.warn('[otp] Live OTP is enabled but sender number is missing.');
 }
 
 try {

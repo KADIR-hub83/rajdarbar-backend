@@ -1,6 +1,5 @@
 import { env } from '../config/env.js';
 
-import nodemailer from 'nodemailer';
 import type { Document } from 'mongodb';
 import { collection, nextId } from '../db/mongo.js';
 import type { OtpCode } from '../models/types.js';
@@ -38,6 +37,7 @@ async function deliver(
   purpose: Purpose
 ) {
   const app = (await getSettings()).app_name;
+
   const text = `${code} is your ${app} verification code. It expires soon. Never share this code.`;
 
   if (env.NODE_ENV === 'test') {
@@ -45,64 +45,78 @@ async function deliver(
     return;
   }
 
-  if (env.OTP_PROVIDER === 'console') {
-    console.log(`[DEV-ONLY OTP] ${channel} -> ${target} (${purpose}): ${code}`);
-    return;
-  }
-
-  if (channel === 'email') {
-    if (!env.SMTP_URL || !env.MAIL_FROM) {
+  // ANDROID SMS GATEWAY PROVIDER
+  if (env.OTP_PROVIDER === 'android') {
+    if (
+      !env.SMS_GATEWAY_BASE_URL ||
+      !env.SMS_GATEWAY_API_KEY
+    ) {
       throw new HttpError(
         503,
-        'EMAIL_NOT_CONFIGURED',
-        'Email delivery is not configured (SMTP_URL, MAIL_FROM)'
+        'SMS_GATEWAY_NOT_CONFIGURED',
+        'Android SMS Gateway is not configured'
       );
     }
 
-    await nodemailer.createTransport(env.SMTP_URL).sendMail({
-      from: env.MAIL_FROM,
-      to: target,
-      subject: `${app} verification code`,
-      text,
-    });
+    const baseUrl = env.SMS_GATEWAY_BASE_URL.replace(/\/+$/, '');
+
+    let res: Response;
+
+    try {
+      res = await fetch(`${baseUrl}/api/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': env.SMS_GATEWAY_API_KEY,
+        },
+        body: JSON.stringify({
+          phone_number: target,
+          message: text,
+          request_id: `otp-${Date.now()}`,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      throw new HttpError(
+        502,
+        'SMS_GATEWAY_UNAVAILABLE',
+        'Android SMS Gateway is unavailable'
+      );
+    }
+
+    if (!res.ok) {
+      throw new HttpError(
+        502,
+        'SMS_GATEWAY_FAILED',
+        'Could not send SMS'
+      );
+    }
+
+    let result: { success?: boolean };
+
+    try {
+      result = await res.json() as { success?: boolean };
+    } catch {
+      throw new HttpError(
+        502,
+        'SMS_GATEWAY_INVALID_RESPONSE',
+        'Invalid response from Android SMS Gateway'
+      );
+    }
+
+    if (!result.success) {
+      throw new HttpError(
+        502,
+        'SMS_GATEWAY_FAILED',
+        'SMS was not queued'
+      );
+    }
+
     return;
   }
 
-  const from = env.OTP_SENDER_NUMBER || env.TWILIO_FROM;
 
-  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || !from) {
-    throw new HttpError(
-      503,
-      'SMS_NOT_CONFIGURED',
-      'SMS delivery is not configured (TWILIO_*)'
-    );
-  }
-
-  const res = await fetch(
-    `https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization:
-          'Basic ' +
-          Buffer.from(
-            `${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`
-          ).toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        To: target,
-        From: from,
-        Body: text,
-      }),
-    }
-  );
-
-  if (!res.ok) {
-    throw new HttpError(502, 'SMS_FAILED', 'Could not send the SMS');
-  }
 }
-
 /**
  * MongoDB OTP creation.
  * The optional legacy argument temporarily keeps old PostgreSQL callers
@@ -138,6 +152,14 @@ export async function sendOtp(
   const code = generateOtp();
   const ttl = (await getSettings()).otp_ttl_minutes;
   const channel = channelOf(target);
+
+if (channel !== 'sms') {
+  throw new HttpError(
+    400,
+    'MOBILE_OTP_ONLY',
+    'OTP verification is available only by mobile SMS'
+  );
+}
 
   const otp: OtpCode = {
     id: await nextId('otp_codes'),

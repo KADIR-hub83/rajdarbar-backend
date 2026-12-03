@@ -1,3 +1,4 @@
+
 import type { Request, RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
@@ -21,15 +22,15 @@ declare global {
   }
 }
 
-const bearer = (req: Request) => {
-  const h = req.headers.authorization;
-  return h?.startsWith('Bearer ') ? h.slice(7) : null;
+const bearer = (req: Request): string | null => {
+  const header = req.headers.authorization;
+  return header?.startsWith('Bearer ') ? header.slice(7) : null;
 };
 
-const verify = (token: string, secret: string, aud: string): any => {
+const verify = (token: string, secret: string, audience: string): any => {
   try {
     return jwt.verify(token, secret, {
-      audience: aud,
+      audience,
       issuer: 'points-platform',
     });
   } catch {
@@ -39,6 +40,7 @@ const verify = (token: string, secret: string, aud: string): any => {
 
 export const requireUser: RequestHandler = async (req, _res, next) => {
   const token = bearer(req);
+
   if (!token) throw unauthorized();
 
   const payload = verify(token, env.JWT_USER_SECRET, 'user');
@@ -49,24 +51,28 @@ export const requireUser: RequestHandler = async (req, _res, next) => {
     throw unauthorized('Access token is invalid', 'TOKEN_INVALID');
   }
 
-  const session = await collection('user_sessions').findOne({
-    id: sid,
-    userId,
-    revokedAt: null,
-    expiresAt: { $gt: new Date() },
-  });
+  const now = new Date();
 
-  if (!session) {
-    throw unauthorized('Session has ended, please sign in again', 'SESSION_ENDED');
-  }
+  // Session and user lookup run concurrently.
+  const [session, user] = await Promise.all([
+    collection('user_sessions').findOne({
+      id: sid,
+      userId,
+      revokedAt: null,
+      expiresAt: { $gt: now },
+    }),
 
-  const user = await collection('users').findOne({
-    id: userId,
-    deletedAt: null,
-  });
+    collection('users').findOne({
+      id: userId,
+      deletedAt: null,
+    }),
+  ]);
 
-  if (!user) {
-    throw unauthorized('Session has ended, please sign in again', 'SESSION_ENDED');
+  if (!session || !user) {
+    throw unauthorized(
+      'Session has ended, please sign in again',
+      'SESSION_ENDED'
+    );
   }
 
   if (user.status !== 'active') {
@@ -87,18 +93,22 @@ export const requireUser: RequestHandler = async (req, _res, next) => {
 };
 
 export const maintenanceGuard: RequestHandler = async (_req, _res, next) => {
-  if ((await getSettings()).maintenance_mode) {
+  const settings = await getSettings();
+
+  if (settings.maintenance_mode) {
     throw new HttpError(
       503,
       'MAINTENANCE',
       'The app is temporarily under maintenance'
     );
   }
+
   next();
 };
 
 export const requireAdmin: RequestHandler = async (req, _res, next) => {
   const token = bearer(req);
+
   if (!token) throw unauthorized();
 
   const payload = verify(token, env.JWT_ADMIN_SECRET, 'admin');
@@ -109,39 +119,46 @@ export const requireAdmin: RequestHandler = async (req, _res, next) => {
     throw unauthorized('Access token is invalid', 'TOKEN_INVALID');
   }
 
-  const session = await collection('user_sessions').findOne({
-    id: sid,
-    adminId,
-    revokedAt: null,
-    expiresAt: { $gt: new Date() },
-  });
+  const now = new Date();
 
-  if (!session) {
-    throw unauthorized('Session has ended, please sign in again', 'SESSION_ENDED');
-  }
+  // Session and admin lookup run concurrently.
+  const [session, admin] = await Promise.all([
+    collection('user_sessions').findOne({
+      id: sid,
+      adminId,
+      revokedAt: null,
+      expiresAt: { $gt: now },
+    }),
 
-  const admin = await collection('admins').findOne({
-    id: adminId,
-    deletedAt: null,
-  });
+    collection('admins').findOne({
+      id: adminId,
+      deletedAt: null,
+    }),
+  ]);
 
-  if (!admin) {
-    throw unauthorized('Session has ended, please sign in again', 'SESSION_ENDED');
+  if (!session || !admin) {
+    throw unauthorized(
+      'Session has ended, please sign in again',
+      'SESSION_ENDED'
+    );
   }
 
   if (admin.status !== 'active') {
     throw forbidden('Admin account is not active', 'ADMIN_INACTIVE');
   }
 
-  const role = await collection('admin_roles').findOne({
-    id: admin.roleId,
-  });
+  // Role and permissions are also loaded concurrently.
+  const [role, permissionDocs] = await Promise.all([
+    collection('admin_roles').findOne({
+      id: admin.roleId,
+    }),
 
-  const permissionDocs = await collection('admin_permissions')
-    .find({ roleId: admin.roleId })
-    .toArray();
+    collection('admin_permissions')
+      .find({ roleId: admin.roleId })
+      .toArray(),
+  ]);
 
-  const permissions = permissionDocs.map((p: any) => p.permission);
+  const permissions = permissionDocs.map((permission: any) => permission.permission);
 
   req.admin = {
     id: admin.id,
@@ -153,10 +170,11 @@ export const requireAdmin: RequestHandler = async (req, _res, next) => {
   };
 
   (req as any).mustChangePassword = admin.mustChangePassword;
+
   next();
 };
 
-export const hasPerm = (req: Request, perm: string) =>
+export const hasPerm = (req: Request, perm: string): boolean =>
   !!req.admin &&
   (req.admin.permissions.includes('*') ||
     req.admin.permissions.includes(perm));
@@ -165,5 +183,6 @@ export const can = (perm: string): RequestHandler => (req, _res, next) => {
   if (!hasPerm(req, perm)) {
     throw forbidden(`Missing permission: ${perm}`, 'PERMISSION_DENIED');
   }
+
   next();
 };
