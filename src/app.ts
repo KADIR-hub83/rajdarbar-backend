@@ -25,6 +25,8 @@ import subscriptionRoutes from './routes/subscriptions.js';
 import bidRoutes from './routes/bids.js';
 import adminBids from './routes/admin/bids.js';
 import adminSubscriptions from './routes/admin/subscriptions.js';
+import pushRoutes from './routes/push.js';
+import adminPush from './routes/admin/push.js';
 
 
 export function createApp() {
@@ -70,6 +72,7 @@ app.set(
   v1.use('/auth', maintenanceGuard, authRoutes);
   v1.use('/otp', maintenanceGuard, otpRoutes);
   v1.use('/me', maintenanceGuard, requireUser, meRoutes);
+  v1.use('/push', maintenanceGuard, pushRoutes);
   v1.use('/markets', maintenanceGuard, marketRoutes); 
   v1.use('/subscriptions', subscriptionRoutes);
   v1.use('/bids', maintenanceGuard, requireUser, bidRoutes);
@@ -81,6 +84,7 @@ app.set(
     if ((req as any).mustChangePassword) return next(Object.assign(new Error('Password change required'), { status: 403 }));
     next();
   });
+    admin.use('/push', adminPush);
   admin.use('/users', adminUsers);
   admin.use('/subscriptions', adminSubscriptions);
   admin.use('/games', adminGames);
