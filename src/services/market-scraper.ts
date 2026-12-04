@@ -2,6 +2,7 @@ import { env } from '../config/env.js';
 import { collection, isMongoDuplicateKey, nextId } from '../db/mongo.js';
 import { emitActivity } from '../lib/events.js';
 import { marketKey, parseMarkets, splitResult, type ScrapedMarket } from './market-parser.js';
+import { istDay } from './marketDay.js';
 
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
@@ -107,6 +108,11 @@ async function doScrape(trigger: 'auto' | 'manual'): Promise<ScrapeSummary> {
     const set: Record<string, any> = { lastSeenAt: now };
     if (m.time && m.time !== existing.time) set.time = m.time;
     if (existing.resultMode !== 'manual' && !m.invalid && m.result !== existing.result) {   // a typo'd result never overwrites a good one
+      // keep the last finished result, so the app can still say "Yesterday · 3 Dec" after the source resets to ***
+      if (existing.result?.split('-').length === 3 && existing.resultUpdatedAt
+        && istDay(new Date(existing.resultUpdatedAt).getTime()) !== istDay(new Date(now as any).getTime())) {
+        Object.assign(set, { prevResult: existing.result, prevResultAt: existing.resultUpdatedAt });
+      }
 
       Object.assign(set, { result: m.result, ...splitResult(m.result), resultUpdatedAt: now });
     }

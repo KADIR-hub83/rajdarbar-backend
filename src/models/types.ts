@@ -3,6 +3,7 @@ import type { ObjectId } from 'mongodb';
 // Common timestamps
 export interface Timestamps {
   createdAt: Date;
+  otpFlowId?: string;
   updatedAt?: Date;
 }
 

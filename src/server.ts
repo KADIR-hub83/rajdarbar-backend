@@ -6,6 +6,7 @@ import { closeCache } from './lib/cache.js';
 import { attachWebSocket } from './ws.js';
 import { startResultFetchScheduler } from './services/result-fetch-scheduler.js';
 import { startMarketScraper, stopMarketScraper } from './services/market-scraper.js';
+import { startBidSettler } from './services/bidSettlement.js';
 
 async function main() {
   await connectMongo();
@@ -17,6 +18,7 @@ async function main() {
 
   startResultFetchScheduler();
   await startMarketScraper();
+  startBidSettler();
 
   server.listen(env.PORT, () => {
     console.log(`API listening on :${env.PORT} (${env.NODE_ENV})`);

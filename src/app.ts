@@ -22,6 +22,8 @@ import adminMarkets from './routes/admin/markets.js';   // imports me
 import marketRoutes from './routes/markets.js';  
 import { getSettings } from './services/settings.js';
 import subscriptionRoutes from './routes/subscriptions.js';
+import bidRoutes from './routes/bids.js';
+import adminBids from './routes/admin/bids.js';
 import adminSubscriptions from './routes/admin/subscriptions.js';
 
 
@@ -70,6 +72,7 @@ app.set(
   v1.use('/me', maintenanceGuard, requireUser, meRoutes);
   v1.use('/markets', maintenanceGuard, marketRoutes); 
   v1.use('/subscriptions', subscriptionRoutes);
+  v1.use('/bids', maintenanceGuard, requireUser, bidRoutes);
 
   const admin = express.Router();
   admin.use('/auth', adminAuthPublic);
@@ -83,6 +86,7 @@ app.set(
   admin.use('/games', adminGames);
   admin.use('/rounds', roundsRouter);
   admin.use('/predictions', predictionsRouter);
+  admin.use('/bids', adminBids);
   admin.use('/markets', adminMarkets);   
   admin.use('/results-fetch', adminResultsFetch);
   admin.use('/source-monitor', adminSourceMonitor);

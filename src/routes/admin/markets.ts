@@ -8,6 +8,7 @@ import { can } from '../../middleware/auth.js';
 import { audit } from '../../services/audit.js';
 import { buildResult, marketKey } from '../../services/market-parser.js';
 import { getScrapeStatus, scrapeNow } from '../../services/market-scraper.js';
+import { isHoliday, todaysResult } from '../../services/marketDay.js';
 
 const r = Router();
 
@@ -19,6 +20,8 @@ const view = (m: any) => ({
   id: m.id, name: m.name, displayName: m.displayName ?? null, time: m.time ?? '',
   openPanna: m.openPanna ?? '', jodi: m.jodi ?? '', closePanna: m.closePanna ?? '', result: m.result ?? '',
   source: m.source, resultMode: m.resultMode, visible: !!m.visible, sortOrder: m.sortOrder ?? 0,
+  holiday: !!m.holiday, offDays: m.offDays ?? [], holidayToday: isHoliday(m), resultIsToday: !!todaysResult(m),
+  prevResult: m.prevResult ?? '', prevResultAt: m.prevResultAt ?? null,
   lastSeenAt: m.lastSeenAt ?? null, resultUpdatedAt: m.resultUpdatedAt ?? null, updatedAt: m.updatedAt, createdAt: m.createdAt,
 });
 
@@ -97,6 +100,8 @@ r.patch('/:id', can('markets.write'), async (req, res) => {
     sortOrder: z.number().int().min(0).max(9999).optional(),
     time: plainText(0, 40).optional(),
     resultMode: z.enum(['auto', 'manual']).optional(),
+    holiday: z.boolean().optional(),
+    offDays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
     ...resultFields,
   }).parse(req.body);
 
@@ -109,6 +114,8 @@ r.patch('/:id', can('markets.write'), async (req, res) => {
   if (b.displayName !== undefined) set.displayName = b.displayName;
   if (b.sortOrder !== undefined) set.sortOrder = b.sortOrder;
   if (b.time !== undefined) set.time = b.time;
+  if (b.holiday !== undefined) set.holiday = b.holiday;
+  if (b.offDays !== undefined) set.offDays = [...new Set(b.offDays)].sort();
 
   const touchesResult = b.openPanna !== undefined || b.jodi !== undefined || b.closePanna !== undefined;
   if (touchesResult) {

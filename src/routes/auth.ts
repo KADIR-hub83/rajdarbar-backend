@@ -35,6 +35,19 @@ const r = Router();
 const identifier = z.string().trim().min(3).max(254);
 const code = z.string().regex(/^\d{6}$/, 'Code must be 6 digits');
 
+r.post('/check-mobile', authLimiter, async (req, res) => {
+  const b = z.object({
+    mobile: z.string().trim().regex(/^\+[1-9]\d{7,14}$/),
+  }).parse(req.body);
+
+  const existing = await collection('users').findOne({
+    mobile: b.mobile,
+    deletedAt: null,
+  });
+
+  res.json({ exists: !!existing });
+});
+
 r.post('/signup', authLimiter, async (req, res) => {
   res.status(201).json(await signup(SignupBody.parse(req.body)));
 });

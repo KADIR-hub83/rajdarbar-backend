@@ -193,6 +193,15 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
   // Analytics: won/lost outcome counts.
   await db.collection('prediction_results').createIndex({ outcome: 1 });
 
+  // Market bids (Single Digit, Jodi, Pana ... placed from the app)
+  await db.collection('market_bids').createIndex({ userId: 1, id: -1 });
+  await db.collection('market_bids').createIndex({ marketId: 1, createdAt: -1 });
+  await db.collection('market_bids').createIndex({ createdAt: -1 });
+  await db.collection('market_bids').createIndex({ batchId: 1 });
+  await db.collection('market_bids').createIndex({
+    marketId: 1, gameType: 1, session: 1, number: 1,
+  });
+
   // Coupons
   await db.collection('coupons').createIndex(
     { code: 1 },

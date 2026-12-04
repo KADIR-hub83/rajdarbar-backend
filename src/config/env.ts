@@ -26,10 +26,14 @@ const Schema = z.object({
   BCRYPT_COST: z.coerce.number().min(4).max(15).default(12),
   APP_TIMEZONE: z.string().default('UTC'),
 
-  // Android SMS Gateway only
-  OTP_PROVIDER: z.literal('android').default('android'),
-  SMS_GATEWAY_BASE_URL: z.string().url().optional(),
-  SMS_GATEWAY_API_KEY: z.string().optional(),
+// SMS providers
+OTP_PROVIDER: z.enum(['android', 'otpflow']).default('android'),
+
+SMS_GATEWAY_BASE_URL: z.string().url().optional(),
+SMS_GATEWAY_API_KEY: z.string().optional(),
+
+OTPFLOW_BASE_URL: z.string().url().default('https://otpflow.in'),
+OTPFLOW_API_KEY: z.string().optional(),
 
   SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
     MARKETS_SCRAPER_ENABLED: z.enum(['true', 'false']).default('true'),
@@ -52,14 +56,26 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 
-if (
-  env.NODE_ENV === 'production' &&
-  (!env.SMS_GATEWAY_BASE_URL || !env.SMS_GATEWAY_API_KEY)
-) {
-  console.error(
-    'Android SMS Gateway is required in production. Configure SMS_GATEWAY_BASE_URL and SMS_GATEWAY_API_KEY.'
-  );
-  process.exit(1);
+if (env.NODE_ENV === 'production') {
+  if (
+    env.OTP_PROVIDER === 'android' &&
+    (!env.SMS_GATEWAY_BASE_URL || !env.SMS_GATEWAY_API_KEY)
+  ) {
+    console.error(
+      'Android SMS Gateway is required. Configure SMS_GATEWAY_BASE_URL and SMS_GATEWAY_API_KEY.'
+    );
+    process.exit(1);
+  }
+
+  if (
+    env.OTP_PROVIDER === 'otpflow' &&
+    !env.OTPFLOW_API_KEY
+  ) {
+    console.error(
+      'OTPFLOW_API_KEY is required when OTP_PROVIDER=otpflow.'
+    );
+    process.exit(1);
+  }
 }
 
 try {
