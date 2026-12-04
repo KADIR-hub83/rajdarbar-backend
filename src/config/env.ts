@@ -12,7 +12,13 @@ const Schema = z.object({
   // Legacy PostgreSQL (temporary during migration)
   DATABASE_URL: z.string().optional(),
 
+
+
   REDIS_URL: z.string().optional(),
+
+    // Supabase Storage - server-side secrets only
+  SUPABASE_URL: z.string().url().optional(),
+  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1).optional(),
 
   JWT_USER_SECRET: z.string().min(32, 'JWT_USER_SECRET must be at least 32 characters'),
   JWT_ADMIN_SECRET: z.string().min(32, 'JWT_ADMIN_SECRET must be at least 32 characters'),

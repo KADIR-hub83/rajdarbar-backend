@@ -311,6 +311,26 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
     userId: 1,
     expiresAt: -1,
   });
+  // Fast user-specific bid history with status filters.
+await db.collection('market_bids').createIndex({
+  userId: 1,
+  status: 1,
+  id: -1,
+});
+
+await db.collection('market_bids').createIndex({
+  userId: 1,
+  marketId: 1,
+  status: 1,
+  id: -1,
+});
+
+await db.collection('market_bids').createIndex({
+  userId: 1,
+  createdAt: -1,
+  id: -1,
+});
+
 
   // Atomic numeric ID counter: MongoDB already has a unique _id index.
 

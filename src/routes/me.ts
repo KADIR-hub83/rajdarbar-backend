@@ -8,8 +8,35 @@ import { paged, pageQ, plainText, offsetOf } from '../lib/http.js';
 import { assertPasswordPolicy, emailSchema, mobileSchema, passwordSchema, usernameSchema } from '../services/auth.js';
 import { consumeOtp, channelOf, normalizeTarget, sendOtp } from '../services/otp.js';
 import { revokeAll, revokeSession, touchActivity } from '../services/sessions.js';
+import multer from 'multer';
+import { randomUUID } from 'node:crypto';
+import { env } from '../config/env.js';
 
 const r = Router();
+
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (_req, file, callback) => {
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      return callback(
+        new HttpError(
+          400,
+          'AVATAR_INVALID_TYPE',
+          'Only JPG, PNG and WEBP images are allowed'
+        )
+      );
+    }
+
+    callback(null, true);
+  },
+});
+
 const users = () => collection('users');
 const profiles = () => collection('user_profiles');
 const sessions = () => collection('user_sessions');
@@ -107,6 +134,149 @@ r.patch('/username', async (req, res) => {
 
   res.json(await accountView(req.user!.id));
 });
+
+
+r.post('/avatar', avatarUpload.single('avatar'), async (req, res) => {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw new HttpError(
+      500,
+      'AVATAR_STORAGE_NOT_CONFIGURED',
+      'Avatar storage is not configured'
+    );
+  }
+
+  if (!req.file) {
+    throw new HttpError(
+      400,
+      'AVATAR_REQUIRED',
+      'Please select a profile image'
+    );
+  }
+
+  const userId = req.user!.id;
+
+  const extensionByType: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  };
+
+  const extension = extensionByType[req.file.mimetype];
+
+  if (!extension) {
+    throw new HttpError(
+      400,
+      'AVATAR_INVALID_TYPE',
+      'Only JPG, PNG and WEBP images are allowed'
+    );
+  }
+
+  const bucket = 'rajdarbar-profile-photo';
+  const supabaseUrl = env.SUPABASE_URL.replace(/\/+$/, '');
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+
+  // Keep old avatar URL so its storage object can be deleted after replacement.
+  const oldProfile = await profiles().findOne({ userId });
+  const oldAvatarUrl =
+    typeof oldProfile?.avatarUrl === 'string'
+      ? oldProfile.avatarUrl
+      : null;
+
+  const filePath = `${userId}/${randomUUID()}.${extension}`;
+
+  const uploadUrl =
+    `${supabaseUrl}/storage/v1/object/${bucket}/${filePath}`;
+
+  const uploadResponse = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      apikey: serviceKey,
+      Authorization: `Bearer ${serviceKey}`,
+      'Content-Type': req.file.mimetype,
+      'x-upsert': 'true',
+    },
+    body: new Uint8Array(req.file.buffer),
+  });
+
+  if (!uploadResponse.ok) {
+    const errorText = await uploadResponse.text();
+
+    console.error('Supabase avatar upload failed:', errorText);
+
+    throw new HttpError(
+      502,
+      'AVATAR_UPLOAD_FAILED',
+      'Could not upload profile image'
+    );
+  }
+
+  const avatarUrl =
+    `${supabaseUrl}/storage/v1/object/public/${bucket}/${filePath}`;
+
+  // Update MongoDB first. Never delete the old image before this succeeds.
+  await profiles().updateOne(
+    { userId },
+    {
+      $set: {
+        avatarUrl,
+        updatedAt: new Date(),
+      },
+    },
+    { upsert: true }
+  );
+
+  // Delete the previous object only if it belongs to our own Supabase bucket.
+  if (oldAvatarUrl && oldAvatarUrl !== avatarUrl) {
+    try {
+      const oldUrl = new URL(oldAvatarUrl);
+      const expectedUrl = new URL(supabaseUrl);
+
+      const publicPrefix =
+        `/storage/v1/object/public/${bucket}/`;
+
+      if (
+        oldUrl.origin === expectedUrl.origin &&
+        oldUrl.pathname.startsWith(publicPrefix)
+      ) {
+        const oldFilePath = decodeURIComponent(
+          oldUrl.pathname.slice(publicPrefix.length)
+        );
+
+        if (oldFilePath && !oldFilePath.includes('..')) {
+          const deleteResponse = await fetch(
+            `${supabaseUrl}/storage/v1/object/${bucket}`,
+            {
+              method: 'DELETE',
+              headers: {
+                apikey: serviceKey,
+                Authorization: `Bearer ${serviceKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                prefixes: [oldFilePath],
+              }),
+            }
+          );
+
+          if (!deleteResponse.ok) {
+            const deleteError = await deleteResponse.text();
+
+            console.error(
+              'Old Supabase avatar deletion failed:',
+              deleteError
+            );
+          }
+        }
+      }
+    } catch (error) {
+      // Cleanup failure must not undo the successful profile photo update.
+      console.error('Old avatar cleanup error:', error);
+    }
+  }
+
+  res.json(await accountView(userId));
+});
+
 
 r.post('/change-password', async (req, res) => {
   const b = z.object({
