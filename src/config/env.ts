@@ -37,7 +37,7 @@ OTPFLOW_API_KEY: z.string().optional(),
 
   SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
     MARKETS_SCRAPER_ENABLED: z.enum(['true', 'false']).default('true'),
-  MARKETS_SCRAPE_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(1440).default(5),
+  MARKETS_SCRAPE_INTERVAL_SECONDS: z.coerce.number().int().min(30).max(3600).default(30),
   MARKETS_SOURCES: z.string().default('https://dpboss.net.in,https://sattamatka.world,https://spboss.mobi'),
   MARKETS_DEFAULT_VISIBLE: z.enum(['true', 'false']).default('false'),
 });

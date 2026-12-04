@@ -17,7 +17,8 @@
     "admin:create": "tsx scripts/create-admin.ts",
     "admin:create:prod": "node dist/scripts/create-admin.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test --test-concurrency=1 test/*.test.ts"
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
+    "worker": "node dist/src/worker.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

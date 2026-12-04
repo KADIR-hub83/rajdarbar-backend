@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { collection, isMongoDuplicateKey, nextId } from '../../db/mongo.js';
 import { badRequest, conflict, notFound, tooMany } from '../../lib/errors.js';
+import { invalidate } from '../../lib/cache.js';
 import { emitActivity } from '../../lib/events.js';
 import { idParam, plainText } from '../../lib/http.js';
 import { can } from '../../middleware/auth.js';
@@ -78,6 +79,7 @@ r.post('/', can('markets.write'), async (req, res) => {
   try { await collection('markets').insertOne(doc); }
   catch (e) { if (isMongoDuplicateKey(e)) throw conflict('A market with this name already exists', 'MARKET_EXISTS'); throw e; }
   await audit(req, 'market.create', { type: 'market', id: doc.id }, { name: b.name });
+  await invalidate('markets:public:snapshot:v1');
   emitActivity('markets');
   res.status(201).json(view(doc));
 });
@@ -87,6 +89,7 @@ r.post('/bulk-visibility', can('markets.write'), async (req, res) => {
   const b = z.object({ ids: z.array(z.number().int().positive()).min(1).max(500), visible: z.boolean() }).parse(req.body);
   const out = await collection('markets').updateMany({ id: { $in: b.ids } }, { $set: { visible: b.visible, updatedAt: new Date(), updatedBy: req.admin?.id ?? null } });
   await audit(req, 'market.bulk_visibility', undefined, { count: out.modifiedCount, visible: b.visible });
+  await invalidate('markets:public:snapshot:v1');
   emitActivity('markets');
   res.json({ ok: true, modified: out.modifiedCount });
 });
@@ -130,6 +133,7 @@ r.patch('/:id', can('markets.write'), async (req, res) => {
   await collection('markets').updateOne({ id }, { $set: set });
   const { updatedAt: _u, updatedBy: _b, ...changes } = set;
   await audit(req, 'market.update', { type: 'market', id }, { name: m.name, ...changes });
+  await invalidate('markets:public:snapshot:v1');
   emitActivity('markets');
   res.json(view({ ...m, ...set }));
 });
@@ -142,6 +146,7 @@ r.delete('/:id', can('markets.write'), async (req, res) => {
   if (m.source !== 'custom') throw conflict('Fetched markets cannot be deleted — hide it instead', 'MARKET_NOT_DELETABLE');
   await collection('markets').deleteOne({ id });
   await audit(req, 'market.delete', { type: 'market', id }, { name: m.name });
+  await invalidate('markets:public:snapshot:v1');
   emitActivity('markets');
   res.json({ ok: true });
 });

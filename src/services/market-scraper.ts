@@ -1,4 +1,5 @@
 import { env } from '../config/env.js';
+import { invalidate } from '../lib/cache.js';
 import { collection, isMongoDuplicateKey, nextId } from '../db/mongo.js';
 import { emitActivity } from '../lib/events.js';
 import { marketKey, parseMarkets, splitResult, type ScrapedMarket } from './market-parser.js';
@@ -126,7 +127,10 @@ async function doScrape(trigger: 'auto' | 'manual'): Promise<ScrapeSummary> {
   await collection('market_scrape_logs').insertOne({ id: await nextId('market_scrape_logs'), ...summary, createdAt: now });
   await collection('market_scrape_logs').deleteMany({ createdAt: { $lt: new Date(Date.now() - 7 * 86_400_000) } });
 
-  if (created || updated) emitActivity('markets');
+  if (created || updated) {
+    await invalidate('markets:public:snapshot:v1');
+    emitActivity('markets');
+  }
   if (status === 'failed') console.error('[markets] scrape failed:', reports.map((r) => `${r.host}: ${r.error ?? '0 markets'}`).join(' | '));
   else console.log(`[markets] scrape ok: ${merged.size} found, ${created} new, ${updated} updated`);
   return summary;
@@ -143,7 +147,7 @@ export async function getScrapeStatus() {
   const last = await collection('market_scrape_logs').find({}).sort({ createdAt: -1 }).limit(1).next();
   return {
     enabled: env.MARKETS_SCRAPER_ENABLED === 'true',
-    intervalMinutes: env.MARKETS_SCRAPE_INTERVAL_MINUTES,
+    intervalSeconds: env.MARKETS_SCRAPE_INTERVAL_SECONDS,
     defaultVisible: env.MARKETS_DEFAULT_VISIBLE === 'true',
     sources: configuredSources().map((u) => new URL(u).hostname),
     last: last ? { status: last.status, trigger: last.trigger, found: last.found, created: last.created, updated: last.updated, sources: last.sources, at: last.createdAt } : null,
@@ -151,13 +155,32 @@ export async function getScrapeStatus() {
 }
 
 let timer: NodeJS.Timeout | undefined;
+let initialTimer: NodeJS.Timeout | undefined;
+
 export async function startMarketScraper() {
   await ensureMarketIndexes();
-  if (env.MARKETS_SCRAPER_ENABLED !== 'true') { console.log('[markets] auto-fetch disabled (MARKETS_SCRAPER_ENABLED=false)'); return; }
-  const run = () => void scrapeNow('auto').catch((e) => console.error('[markets] scrape error:', safeError(e)));
-  setTimeout(run, 5_000).unref();
-  timer = setInterval(run, env.MARKETS_SCRAPE_INTERVAL_MINUTES * 60_000);
-  timer.unref();
-  console.log(`[markets] auto-fetch every ${env.MARKETS_SCRAPE_INTERVAL_MINUTES} min from ${configuredSources().length} source(s)`);
+
+  if (env.MARKETS_SCRAPER_ENABLED !== 'true') {
+    console.log('[markets] auto-fetch disabled (MARKETS_SCRAPER_ENABLED=false)');
+    return;
+  }
+
+  const run = () =>
+    void scrapeNow('auto').catch((e) =>
+      console.error('[markets] scrape error:', safeError(e)),
+    );
+
+  initialTimer = setTimeout(run, 5_000);
+  timer = setInterval(run, env.MARKETS_SCRAPE_INTERVAL_SECONDS * 1000);
+
+  console.log(
+    `[markets] auto-fetch every ${env.MARKETS_SCRAPE_INTERVAL_SECONDS} sec from ${configuredSources().length} source(s)`,
+  );
 }
-export const stopMarketScraper = () => { if (timer) clearInterval(timer); timer = undefined; };
+
+export const stopMarketScraper = () => {
+  if (initialTimer) clearTimeout(initialTimer);
+  if (timer) clearInterval(timer);
+  initialTimer = undefined;
+  timer = undefined;
+};
