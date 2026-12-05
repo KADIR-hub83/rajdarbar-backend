@@ -113,6 +113,28 @@ async function fetchAccessToken(): Promise<string> {
   return cachedToken.token;
 }
 
+
+/** Checks that the Firebase key really works (login + permission) without sending anything to a phone. */
+export async function fcmPing(): Promise<{ ok: boolean; message: string }> {
+  const s = loadServiceAccount();
+  if (!s) return { ok: false, message: 'FCM_SERVICE_ACCOUNT_B64 / _JSON / _PATH is not set (or the JSON is invalid)' };
+  try {
+    const res = await fetch(`https://fcm.googleapis.com/v1/projects/${s.project_id}/messages:send`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${await accessToken()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ validate_only: true, message: { token: 'ping-check-token', notification: { title: 'ping', body: 'ping' } } }),
+    });
+    const j: any = await res.json().catch(() => ({}));
+    const status = j?.error?.status ?? '';
+    // an "invalid token" answer proves login + project + permission are all fine
+    if (res.ok || status === 'INVALID_ARGUMENT' || status === 'NOT_FOUND') return { ok: true, message: `Firebase accepted the key (project ${s.project_id})` };
+    if (status === 'PERMISSION_DENIED') return { ok: false, message: 'PERMISSION_DENIED – enable "Firebase Cloud Messaging API (V1)" in Google Cloud for this project, and use a key from the SAME Firebase project' };
+    return { ok: false, message: `${status || res.status}: ${j?.error?.message ?? 'unexpected answer'}` };
+  } catch (e) {
+    return { ok: false, message: (e as Error).message };
+  }
+}
+
 type One = { r: 'ok' | 'invalid' | 'fail'; err?: string };
 
 async function sendFcmOne(token: string, p: PushPayload, attempt = 0): Promise<One> {
@@ -237,7 +259,9 @@ export async function resolveDevices(a: Audience, category: 'announcements' | 'r
     filter.userId = { $in: ids };
   }
 
-  const docs = await collection('push_devices').find(filter).limit(200_000).toArray();
+  const all = await collection('push_devices').find(filter).sort({ id: 1 }).limit(200_000).toArray();
+  const seen = new Set<string>(); // one notification per phone, even if the same token has two records
+  const docs = all.filter((d: any) => (seen.has(d.token) ? false : (seen.add(d.token), true)));
   const userIds = [...new Set(docs.map((d: any) => d.userId).filter((x: any) => x != null))] as number[];
   if (!userIds.length) return docs.map(toDevice);
 

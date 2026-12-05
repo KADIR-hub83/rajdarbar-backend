@@ -14,7 +14,7 @@ const r = Router();
 async function userIdFromBearer(authorization?: string): Promise<number | null> {
   try {
     if (!authorization?.startsWith('Bearer ')) return null;
-    const p: any = jwt.verify(authorization.slice(7), env.JWT_USER_SECRET, { audience: 'user', issuer: 'points-platform' });
+    const p: any = jwt.verify(authorization.slice(7), env.JWT_USER_SECRET, { audience: 'user', issuer: 'points-platform', ignoreExpiration: true }); // the session row below proves the user is still signed in
     const userId = Number(p.sub);
     if (!p.sid || !Number.isSafeInteger(userId)) return null;
     const [session, user] = await Promise.all([
@@ -23,6 +23,12 @@ async function userIdFromBearer(authorization?: string): Promise<number | null> 
     ]);
     return session && user ? userId : null;
   } catch { return null; }
+}
+
+/** One phone = one record: if the same token somehow has several records, keep the oldest and drop the rest. */
+async function dedupeByToken(token: string) {
+  const docs = await collection('push_devices').find({ token }, { projection: { id: 1 } }).sort({ id: 1 }).toArray();
+  if (docs.length > 1) await collection('push_devices').deleteMany({ token, id: { $ne: docs[0].id } });
 }
 
 r.post('/devices', async (req, res) => {
@@ -40,9 +46,6 @@ r.post('/devices', async (req, res) => {
   const now = new Date();
   const authedUser = b.loggedIn ? await userIdFromBearer(req.headers.authorization) : null;
 
-  // the same token can only belong to one device record (reinstall)
-  await devices.deleteMany({ token: b.token, deviceId: { $ne: b.deviceId } });
-
   const existing: any = await devices.findOne({ deviceId: b.deviceId });
   // signed out -> unlink. signed in with a valid token -> link. signed in but token expired -> keep what we had.
   const userId = !b.loggedIn ? null : authedUser ?? existing?.userId ?? null;
@@ -56,6 +59,7 @@ r.post('/devices', async (req, res) => {
     });
   }
 
+  await dedupeByToken(b.token);
   res.json({ ok: true });
 
   // first time this phone is seen -> welcome notification (claimed atomically so it can never be sent twice)
