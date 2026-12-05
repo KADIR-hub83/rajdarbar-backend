@@ -55,7 +55,7 @@ app.set(
 );
   app.use(helmet());
   const origins = env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
-  app.use(cors({ origin: origins.length ? origins : env.NODE_ENV === 'production' ? false : true, credentials: false, maxAge: 600 }));
+  app.use(cors({ origin: '*', credentials: false, maxAge: 600 }));
   if (env.NODE_ENV !== 'test') app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
   app.use(express.json({ limit: '100kb' }));
   app.use(globalLimiter);
