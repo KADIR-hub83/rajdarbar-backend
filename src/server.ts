@@ -7,9 +7,13 @@ import { attachWebSocket } from './ws.js';
 import { startResultFetchScheduler } from './services/result-fetch-scheduler.js';
 import { startMarketScraper, stopMarketScraper } from './services/market-scraper.js';
 import { startBidSettler } from './services/bidSettlement.js';
+import { ensureChartRateDefaults } from './services/chartRates.js';
+import { startRealtime, stopRealtime } from './lib/realtime.js';
 
 async function main() {
   await connectMongo();
+  await ensureChartRateDefaults();
+await startRealtime();
 
   console.log('MongoDB connected and indexes initialized');
 
@@ -30,6 +34,7 @@ async function main() {
     console.log('Shutting down...');
     stopMarketScraper();
     server.close();
+    await stopRealtime();
     await closeCache();
     await closeMongo();
     process.exit(0);

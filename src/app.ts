@@ -27,6 +27,13 @@ import adminBids from './routes/admin/bids.js';
 import adminSubscriptions from './routes/admin/subscriptions.js';
 import pushRoutes from './routes/push.js';
 import adminPush from './routes/admin/push.js';
+import chartRateRoutes from './routes/chartRates.js';
+import adminChartRates from './routes/admin/chartRates.js';
+import { payoutRouter } from './routes/payout.js';
+import { adminPayoutRouter } from './routes/admin/payout.js';
+import depositRoutes from './routes/deposits.js';
+import walletRoutes from './routes/wallet.js';
+import adminFunds from './routes/admin/funds.js';
 
 
 export function createApp() {
@@ -72,10 +79,17 @@ app.set(
   v1.use('/auth', maintenanceGuard, authRoutes);
   v1.use('/otp', maintenanceGuard, otpRoutes);
   v1.use('/me', maintenanceGuard, requireUser, meRoutes);
+  v1.use('/me', maintenanceGuard, requireUser, payoutRouter);
+v1.use('/me', maintenanceGuard, requireUser, meRoutes);
   v1.use('/push', maintenanceGuard, pushRoutes);
   v1.use('/markets', maintenanceGuard, marketRoutes); 
   v1.use('/subscriptions', subscriptionRoutes);
+    v1.use('/deposits', depositRoutes);                                  // PayU callback public hai, baaki routes me requireUser lagaya hai
+  v1.use('/wallet', maintenanceGuard, requireUser, walletRoutes); 
   v1.use('/bids', maintenanceGuard, requireUser, bidRoutes);
+  v1.use('/chart-rates', maintenanceGuard, chartRateRoutes);
+
+
 
   const admin = express.Router();
   admin.use('/auth', adminAuthPublic);
@@ -84,14 +98,18 @@ app.set(
     if ((req as any).mustChangePassword) return next(Object.assign(new Error('Password change required'), { status: 403 }));
     next();
   });
-    admin.use('/push', adminPush);
+  admin.use('/', adminPayoutRouter); 
+  admin.use('/push', adminPush);
+  // admin.use('/admin', adminPayoutRouter);
   admin.use('/users', adminUsers);
   admin.use('/subscriptions', adminSubscriptions);
+  admin.use('/funds', adminFunds);
   admin.use('/games', adminGames);
   admin.use('/rounds', roundsRouter);
   admin.use('/predictions', predictionsRouter);
   admin.use('/bids', adminBids);
   admin.use('/markets', adminMarkets);   
+  admin.use('/chart-rates', adminChartRates);
   admin.use('/results-fetch', adminResultsFetch);
   admin.use('/source-monitor', adminSourceMonitor);
   admin.use('/', adminAdmins);

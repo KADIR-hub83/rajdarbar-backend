@@ -330,6 +330,36 @@ await db.collection('market_bids').createIndex({
   createdAt: -1,
   id: -1,
 });
+  // Chart rates (admin-configurable, shared public snapshot is cached in Redis)
+  await db.collection('chart_rates').createIndex({ key: 1 }, { unique: true });
+  await db.collection('chart_rates').createIndex({ enabled: 1, sortOrder: 1 });
+  await db.collection('chart_rate_history').createIndex({ id: -1 }, { unique: true });
+  await db.collection('chart_rate_history').createIndex({ version: -1 });
+
+    // Payout: payment methods
+  await db.collection('payment_methods').createIndex({ id: 1 }, { unique: true });
+  await db.collection('payment_methods').createIndex({ userId: 1, deletedAt: 1 });
+  await db.collection('payment_methods').createIndex({ status: 1, createdAt: -1 });
+
+  // Payout: withdrawals
+  await db.collection('withdrawals').createIndex({ id: 1 }, { unique: true });
+  await db.collection('withdrawals').createIndex({ userId: 1, id: -1 });
+  await db.collection('withdrawals').createIndex({ status: 1, createdAt: -1 });
+  await db.collection('withdrawals').createIndex(
+    { utr: 1 },
+    { unique: true, partialFilterExpression: { utr: { $type: 'string' } } }
+  );
+
+    // Wallet deposits
+  await db.collection('deposits').createIndex({ id: 1 }, { unique: true });
+  await db.collection('deposits').createIndex({ txnid: 1 }, { unique: true });
+  await db.collection('deposits').createIndex({ userId: 1, id: -1 });
+  await db.collection('deposits').createIndex({ status: 1, createdAt: -1 });
+
+  // Wallet ledger: same payment do baar credit na ho
+  await db.collection('wallet_ledger').createIndex({ id: 1 }, { unique: true });
+  await db.collection('wallet_ledger').createIndex({ refType: 1, refId: 1 }, { unique: true });
+  await db.collection('wallet_ledger').createIndex({ userId: 1, id: -1 });
 
 
   // Atomic numeric ID counter: MongoDB already has a unique _id index.

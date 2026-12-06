@@ -3,6 +3,7 @@ import { badRequest, conflict, notFound } from '../lib/errors.js';
 import { emitActivity } from '../lib/events.js';
 import { applyPoints } from './points.js';
 import { GAMES, availability, marketTiming, validNumber, type SessionName } from './bidGames.js';
+import { loadRates, resolveRate } from './bidPayout.js';
 
 export const MIN_BID_POINTS = 1;
 export const MAX_BID_POINTS = 100_000;
@@ -14,6 +15,9 @@ export interface BidInput {
   number: string;
   points: number;
 }
+
+const rateFields = (r: { key: string; stake: number; reward: number } | null) =>
+  r ? { rateKey: r.key, rateStake: r.stake, rateReward: r.reward } : {};
 
 export const batchCode = (id: number) => `BID-${String(id).padStart(8, '0')}`;
 
@@ -66,6 +70,8 @@ export async function placeBids(userId: number, marketId: number, input: BidInpu
     return { def, session, number, points: b.points };
   });
 
+  // Chart rates are read once and saved on every bid, so a bid is paid at the rate the user saw when betting.
+  const rates = await loadRates();
   const batchId = await nextId('market_bid_batches');
 
   const result = await withMongoTransaction(async (s) => {
@@ -93,6 +99,8 @@ export async function placeBids(userId: number, marketId: number, input: BidInpu
         number: r.number,
         points: r.points,
         status: 'pending',
+        pointsAwarded: 0,
+        ...rateFields(resolveRate(rates, r.def.key, r.session, r.number)),
         createdAt: now,
       });
     }
@@ -122,6 +130,9 @@ export const bidView = (b: any) => ({
   points: b.points,
   status: b.status,
   result: b.result ?? null,
+  /** Points added to the wallet for this bid (0 while pending / when lost). */
+  points_awarded: b.status === 'won' ? (b.pointsAwarded ?? 0) : 0,
+  rate: b.rateStake && b.rateReward ? { stake: b.rateStake, reward: b.rateReward } : null,
   settled_at: b.settledAt ?? null,
   created_at: b.createdAt,
 });

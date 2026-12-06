@@ -15,7 +15,10 @@ export const PERMISSIONS = [
   'predictions.read', 'predictions.manage', 'coupons.read', 'coupons.write',
   'reports.read', 'analytics.read', 'notifications.write',
   'tickets.read', 'tickets.write', 'logs.read', 'admins.read',
-  'admins.write', 'roles.write', 'results.fetch.read', 'results.fetch.write', 'results.override', 'results.override', 'markets.read', 'markets.write', 'settings.read', 'settings.write',
+  'admins.write', 'roles.write', 'results.fetch.read', 'results.fetch.write', 'results.override', 'results.override', // replace
+
+// with
+'markets.read', 'markets.write', 'chartrates.read', 'chartrates.write', 'settings.read', 'settings.write',
 ] as const;
 
 const r = Router();
