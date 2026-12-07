@@ -1,5 +1,4 @@
-import { Router } from 'express';
-import express from 'express';
+import express, { Router } from 'express';
 import crypto from 'node:crypto';
 import { collection, nextId } from '../db/mongo.js';
 import { requireUser } from '../middleware/auth.js';
@@ -13,10 +12,21 @@ import { creditWallet } from '../services/wallet.js';
 
 const router = Router();
 
-// Limits paise me. App ke MIN_AMOUNT / MAX_AMOUNT se match rakhna.
-const MIN_PAISE = 10 * 100;
-const MAX_PAISE = 50_000 * 100;
-const PRODUCT_INFO = 'Wallet deposit';
+/* =========================================================
+   CONFIG
+========================================================= */
+
+const CHECKOUT_VALID_MS = 30 * 60 * 1000;          // checkout link 30 min tak valid
+const RECONCILE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000; // pending deposits 3 din tak re-check
+const RECHECK_INTERVAL_MS = 60 * 1000;             // ek deposit ko 60s se pehle dobara PayU se nahi poochte
+const MAX_PENDING_PER_USER = 5;                    // 10 min me max itne pending checkouts
+const PENDING_COUNT_WINDOW_MS = 10 * 60 * 1000;
+
+type DepositStatus = 'pending' | 'success' | 'failed';
+
+/* =========================================================
+   HELPERS
+========================================================= */
 
 const toPaise = (amount: unknown) => {
   const n = Number(amount);
@@ -30,9 +40,31 @@ const escapeHtml = (value: unknown) =>
 
 const publicApiUrl = () => (process.env.PUBLIC_API_BASE_URL || '').replace(/\/$/, '');
 
-/** PayU browser me wapas aata hai, isliye JSON nahi, chhota HTML page dikhate hain. */
+/** PayU productinfo me special characters se bacho (hash/callback mismatch ki common wajah). */
+const safeProductInfo = (name: unknown) =>
+  `Fund package ${String(name ?? '').replace(/[^A-Za-z0-9 _-]/g, ' ').replace(/\s+/g, ' ').trim()}`
+    .trim()
+    .slice(0, 100);
+
+/** User ne PayU ko jo amount diya (paise). checkoutFields sach hai, na mile to amountPaise. */
+const paidPaiseOf = (d: any): number => {
+  const fromFields = toPaise(d?.checkoutFields?.amount);
+  return fromFields > 0 ? fromFields : Number(d?.amountPaise);
+};
+
+/** Wallet me kitna credit hoga (paise). Purane deposits ke liye amountPaise fallback. */
+const creditPaiseOf = (d: any): number => {
+  const c = Number(d?.creditPaise);
+  return Number.isSafeInteger(c) && c > 0 ? c : Number(d?.amountPaise);
+};
+
+/** PayU browser me wapas aata hai, isliye chhota HTML page dikhate hain. */
 const resultPage = (res: any, code: number, title: string, message: string) =>
-  res.status(code).type('html').send(`<!DOCTYPE html><html lang="en"><head>
+  res
+    .status(code)
+    .set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+    .type('html')
+    .send(`<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,Arial,sans-serif;background:#f5f6fa;color:#202124}
@@ -41,98 +73,199 @@ p{color:#666;line-height:1.6}</style></head>
 <body><div class="c"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p>
 <p>You can close this window and return to the app.</p></div></body></html>`);
 
-// ---------------------------------------------------------------------------
-// PayU callback (public). Success aur failure dono isi par aate hain.
-// PayU form-urlencoded POST bhejta hai, isliye urlencoded parser yahin lagaya hai.
-// ---------------------------------------------------------------------------
+/* =========================================================
+   SETTLE: PayU se verify karke wallet credit (idempotent)
+   Callback, status-check aur /me reconcile teeno yahi use karte hain.
+========================================================= */
+
+export async function settleDeposit(deposit: any): Promise<DepositStatus> {
+  if (deposit.status !== 'pending') return deposit.status as DepositStatus;
+
+  const txnid = String(deposit.txnid);
+  const now = new Date();
+
+  await collection('deposits').updateOne({ txnid }, { $set: { lastCheckedAt: now } });
+
+  let verification: any;
+  try {
+    verification = await verifyPayUTransaction(txnid);
+  } catch (e) {
+    console.error('[Deposit] PayU verify request failed', txnid, e);
+    return 'pending'; // network issue: baad me retry hoga
+  }
+
+  if (!verification?.verified) {
+    // Bahut purana aur PayU success nahi bata raha -> expire kar do
+    if (now.getTime() - new Date(deposit.createdAt).getTime() > RECONCILE_WINDOW_MS) {
+      await collection('deposits').updateOne(
+        { txnid, status: 'pending' },
+        { $set: { status: 'failed', failReason: 'expired', updatedAt: now } },
+      );
+      return 'failed';
+    }
+    return 'pending';
+  }
+
+  // PayU success bol raha hai: txnid aur amount match hona zaroori hai.
+  if (
+    verification.txnid !== txnid ||
+    toPaise(verification.amount) !== paidPaiseOf(deposit)
+  ) {
+    console.error('[Deposit] verified payment does not match deposit', {
+      txnid,
+      verifiedTxn: verification.txnid,
+      verifiedAmount: verification.amount,
+      expectedPaise: paidPaiseOf(deposit),
+    });
+    await collection('deposits').updateOne({ txnid }, { $set: { needsReview: true, updatedAt: now } });
+    return 'pending';
+  }
+
+  // Sirf ek request pending -> success la sakti hai, wahi wallet credit karegi.
+  const claim = await collection('deposits').updateOne(
+    { txnid, status: 'pending' },
+    {
+      $set: {
+        status: 'success',
+        payuStatus: verification.status,
+        payuPaymentId: verification.mihpayid,
+        verifiedAt: now,
+        updatedAt: now,
+      },
+    },
+  );
+
+  if (claim.modifiedCount === 1) {
+    try {
+      await creditWallet(deposit.userId, creditPaiseOf(deposit), {
+        refType: 'deposit',
+        refId: deposit.id,
+        note: `PayU ${verification.mihpayid ?? txnid}`,
+      });
+    } catch (e) {
+      // Credit fail hua: wapas pending karo taaki agla retry credit kar sake.
+      await collection('deposits').updateOne(
+        { txnid },
+        { $set: { status: 'pending', updatedAt: new Date() } },
+      );
+      console.error('[Deposit] wallet credit failed', txnid, e);
+      return 'pending';
+    }
+  }
+
+  return 'success';
+}
+
+/** Ek user ke atke hue pending deposits PayU se dobara check karo. */
+async function reconcileUserDeposits(userId: number, limit = 5) {
+  const now = Date.now();
+
+  const stuck = await collection('deposits')
+    .find({
+      userId,
+      status: 'pending',
+      createdAt: { $gt: new Date(now - RECONCILE_WINDOW_MS) },
+      $or: [
+        { lastCheckedAt: { $exists: false } },
+        { lastCheckedAt: { $lt: new Date(now - RECHECK_INTERVAL_MS) } },
+      ],
+    })
+    .sort({ id: -1 })
+    .limit(limit)
+    .toArray();
+
+  for (const d of stuck) {
+    try {
+      await settleDeposit(d);
+    } catch (e) {
+      console.error('[Deposit] reconcile failed', (d as any).txnid, e);
+    }
+  }
+}
+
+/* =========================================================
+   PAYU CALLBACK (public). Success aur failure dono yahin aate hain.
+   PayU form-urlencoded POST bhejta hai, isliye urlencoded parser yahin hai.
+========================================================= */
+
 router.post(
   '/payu/return',
   express.urlencoded({ extended: false, limit: '100kb' }),
   async (req, res) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
 
-    if (!verifyPayUResponseHash(body)) {
-      return resultPage(res, 400, 'Invalid response', 'Payment response could not be verified.');
-    }
-
-    const txnid = String(body.txnid || '');
-    const deposit: any = await collection('deposits').findOne({ txnid });
-
-    if (!deposit) {
-      return resultPage(res, 404, 'Not found', 'Payment transaction not found.');
-    }
-
-    if (deposit.status === 'success') {
-      return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
-    }
-
-    if (
-      toPaise(body.amount) !== deposit.amountPaise ||
-      String(body.productinfo || '') !== deposit.productInfo
-    ) {
-      return resultPage(res, 400, 'Payment mismatch', 'Payment details do not match.');
-    }
-
-    if (String(body.status || '').toLowerCase() !== 'success') {
-      await collection('deposits').updateOne(
-        { txnid, status: 'pending' },
-        { $set: { status: 'failed', payuStatus: String(body.status || 'failed'), updatedAt: new Date() } },
-      );
-      return resultPage(res, 200, 'Payment failed', 'Your payment was not completed. No money was added.');
-    }
-
-    // Browser callback par bharosa nahi: PayU server se dobara verify karo.
-    const verification = await verifyPayUTransaction(txnid);
-
-    if (
-      !verification.verified ||
-      verification.txnid !== txnid ||
-      toPaise(verification.amount) !== deposit.amountPaise
-    ) {
-      return resultPage(res, 400, 'Verification failed', 'Payment could not be verified with PayU. If money was debited, it will be reviewed.');
-    }
-
-    const now = new Date();
-
-    // Sirf ek request pending -> success la sakti hai, wahi wallet credit karegi.
-    const claim = await collection('deposits').updateOne(
-      { txnid, status: 'pending' },
-      {
-        $set: {
-          status: 'success',
-          payuStatus: verification.status,
-          payuPaymentId: verification.mihpayid,
-          verifiedAt: now,
-          updatedAt: now,
-        },
-      },
-    );
-
-    if (claim.modifiedCount === 1) {
-      try {
-        await creditWallet(deposit.userId, deposit.creditPaise ?? deposit.amountPaise, {
-          refType: 'deposit',
-          refId: deposit.id,
-          note: `PayU ${verification.mihpayid ?? txnid}`,
-        });
-      } catch (e) {
-        // Credit fail hua: wapas pending karo taaki retry ho sake.
-        await collection('deposits').updateOne(
-          { txnid },
-          { $set: { status: 'pending', updatedAt: new Date() } },
-        );
-        console.error('[Deposit] wallet credit failed', txnid, e);
-        return resultPage(res, 500, 'Please wait', 'We could not update your wallet yet. It will be retried.');
+      // Hash PayU ke response ki integrity (txnid, amount, productinfo, status ...) check karta hai.
+      if (!verifyPayUResponseHash(body)) {
+        return resultPage(res, 400, 'Invalid response', 'Payment response could not be verified.');
       }
-    }
 
-    return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
+      const txnid = String(body.txnid || '');
+      const deposit: any = await collection('deposits').findOne({ txnid });
+
+      if (!deposit) {
+        return resultPage(res, 404, 'Not found', 'Payment transaction not found.');
+      }
+
+      if (deposit.status === 'success') {
+        return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
+      }
+
+      // Amount wahi hona chahiye jo hamne PayU ko bheja tha.
+      // (productinfo yahan compare nahi karte: hash pehle hi cover karta hai aur
+      //  PayU use badal bhi sakta hai.)
+      if (toPaise(body.amount) !== paidPaiseOf(deposit)) {
+        console.error('[Deposit] callback amount mismatch', {
+          txnid,
+          callbackAmount: body.amount,
+          expectedPaise: paidPaiseOf(deposit),
+        });
+        return resultPage(
+          res,
+          400,
+          'Payment mismatch',
+          'Payment details do not match. If money was debited, it will be reviewed.',
+        );
+      }
+
+      if (String(body.status || '').toLowerCase() !== 'success') {
+        await collection('deposits').updateOne(
+          { txnid, status: 'pending' },
+          {
+            $set: {
+              status: 'failed',
+              payuStatus: String(body.status || 'failed'),
+              updatedAt: new Date(),
+            },
+          },
+        );
+        return resultPage(res, 200, 'Payment failed', 'Your payment was not completed. No money was added.');
+      }
+
+      // Browser callback par bharosa nahi: PayU server se verify karke credit.
+      const status = await settleDeposit(deposit);
+
+      if (status === 'success') {
+        return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
+      }
+
+      return resultPage(
+        res,
+        200,
+        'Confirming payment',
+        'We are confirming your payment. Your wallet will update shortly.',
+      );
+    } catch (e) {
+      console.error('[Deposit] callback error', e);
+      return resultPage(res, 500, 'Please wait', 'Something went wrong. If money was debited, your wallet will be updated automatically.');
+    }
   },
 );
 
-// ---------------------------------------------------------------------------
-// App is URL ko browser me kholta hai; backend stored PayU form submit karta hai.
-// ---------------------------------------------------------------------------
+/* =========================================================
+   CHECKOUT PAGE: app is URL ko browser me kholta hai
+========================================================= */
+
 router.get('/checkout/:txnid', async (req, res) => {
   try {
     const txnid = String(req.params.txnid || '');
@@ -140,6 +273,10 @@ router.get('/checkout/:txnid', async (req, res) => {
 
     if (!deposit || deposit.status !== 'pending' || !deposit.checkoutFields) {
       return res.status(404).send('Checkout session not found or expired.');
+    }
+
+    if (Date.now() - new Date(deposit.createdAt).getTime() > CHECKOUT_VALID_MS) {
+      return res.status(410).send('Checkout session expired. Please start again from the app.');
     }
 
     const mode = process.env.PAYU_ENV?.trim() || 'test';
@@ -198,16 +335,17 @@ setTimeout(function(){try{m.textContent='Redirecting to PayU...';f.submit();}cat
   }
 });
 
-// ---------------------------------------------------------------------------
-// Checkout banao: body { amount } rupees me.
-// ---------------------------------------------------------------------------
+/* =========================================================
+   FUND PACKAGES (app ke liye)
+========================================================= */
 
-
-router.get('/packages', async (_req, res) => {
+router.get('/packages', requireUser, async (_req, res) => {
   const packages = await collection('fund_packages')
     .find({ isActive: true, deletedAt: null })
     .sort({ sortOrder: 1, createdAt: -1 })
     .toArray();
+
+  res.set('Cache-Control', 'no-store');
 
   return res.json({
     items: packages.map((p: any) => ({
@@ -220,8 +358,9 @@ router.get('/packages', async (_req, res) => {
   });
 });
 
-
-
+/* =========================================================
+   CREATE CHECKOUT: body { packageId }
+========================================================= */
 
 router.post('/checkout', requireUser, async (req, res) => {
   const packageId = Number(req.body?.packageId);
@@ -242,21 +381,35 @@ router.post('/checkout', requireUser, async (req, res) => {
 
   const amountPaise = Number(fundPackage.paymentPaise);
   const creditPaise = Number(fundPackage.creditPaise);
-  const productInfo = `Fund package: ${fundPackage.name}`;
 
-  const user: any = await collection('users').findOne({
-    id: req.user!.id,
-    deletedAt: null,
-  });
+  if (
+    !Number.isSafeInteger(amountPaise) || amountPaise < 100 ||
+    !Number.isSafeInteger(creditPaise) || creditPaise < 1
+  ) {
+    throw new HttpError(400, 'INVALID_PACKAGE', 'Fund package configuration is invalid');
+  }
+
+  const user: any = await collection('users').findOne({ id: req.user!.id, deletedAt: null });
   if (!user) throw new HttpError(404, 'USER_NOT_FOUND', 'User not found');
 
   const email = String(user.email || '').trim();
   const phone = String(user.mobile || '').trim();
   const firstname = String(user.fullName || user.full_name || user.username || 'Customer')
-    .trim().slice(0, 60);
+    .trim()
+    .slice(0, 60);
 
   if (!email || !phone) {
     throw new HttpError(400, 'CONTACT_REQUIRED', 'Add your email address and mobile number before payment');
+  }
+
+  // Spam/abuse se bachne ke liye: thode samay me bahut saare pending checkouts nahi.
+  const recentPending = await collection('deposits').countDocuments({
+    userId: req.user!.id,
+    status: 'pending',
+    createdAt: { $gt: new Date(Date.now() - PENDING_COUNT_WINDOW_MS) },
+  });
+  if (recentPending >= MAX_PENDING_PER_USER) {
+    throw new HttpError(429, 'TOO_MANY_PENDING', 'Too many pending payments. Please wait a few minutes and try again.');
   }
 
   const baseUrl = publicApiUrl();
@@ -264,6 +417,7 @@ router.post('/checkout', requireUser, async (req, res) => {
 
   const returnUrl = `${baseUrl}/api/v1/deposits/payu/return`;
   const txnid = `DP${Date.now()}${crypto.randomBytes(4).toString('hex')}`;
+  const productInfo = safeProductInfo(fundPackage.name);
 
   const checkout = createPayUCheckout({
     txnid,
@@ -280,10 +434,8 @@ router.post('/checkout', requireUser, async (req, res) => {
 
   const now = new Date();
 
-  const depositId = await nextId('deposits');
-
   await collection('deposits').insertOne({
-    id: depositId,
+    id: await nextId('deposits'),
     txnid,
     userId: req.user!.id,
     packageId: fundPackage.id,
@@ -309,33 +461,53 @@ router.post('/checkout', requireUser, async (req, res) => {
   });
 });
 
+/* =========================================================
+   PAYMENT STATUS (browser band hone ke baad app yahan se check karta hai)
+========================================================= */
 
-// Payment status (browser band hone ke baad app yahan se check karta hai).
 router.get('/payment/:txnid', requireUser, async (req, res) => {
-  const d: any = await collection('deposits').findOne({
+  let d: any = await collection('deposits').findOne({
     txnid: String(req.params.txnid),
     userId: req.user!.id,
   });
   if (!d) throw new HttpError(404, 'PAYMENT_NOT_FOUND', 'Payment not found');
 
+  if (d.status === 'pending') {
+    try {
+      await settleDeposit(d);
+      d = (await collection('deposits').findOne({ txnid: d.txnid })) ?? d;
+    } catch (e) {
+      console.error('[Deposit] settle on status check failed', e);
+    }
+  }
+
+  res.set('Cache-Control', 'no-store');
+
   return res.json({
     txnid: d.txnid,
     status: d.status,
-    amount: d.amountPaise / 100,
+    amount: paidPaiseOf(d) / 100,
+    creditAmount: creditPaiseOf(d) / 100,
     createdAt: d.createdAt,
     verifiedAt: d.verifiedAt || null,
   });
 });
 
-// User ki deposit history.
+/* =========================================================
+   DEPOSIT HISTORY
+   Page 1 khulte hi atke hue pending deposits auto-settle ho jaate hain.
+========================================================= */
+
 router.get('/me', requireUser, async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = Math.min(50, Math.max(1, Number(req.query.pageSize) || 20));
   const filter = { userId: req.user!.id };
 
+  if (page === 1) await reconcileUserDeposits(req.user!.id);
+
   const [rows, total] = await Promise.all([
     collection('deposits')
-      .find(filter)
+      .find(filter, { projection: { checkoutFields: 0 } })
       .sort({ id: -1 })
       .skip((page - 1) * pageSize)
       .limit(pageSize)
@@ -343,11 +515,15 @@ router.get('/me', requireUser, async (req, res) => {
     collection('deposits').countDocuments(filter),
   ]);
 
+  res.set('Cache-Control', 'no-store');
+
   return res.json({
     items: rows.map((d: any) => ({
       id: d.id,
       txnid: d.txnid,
-      amount: d.amountPaise / 100,
+      packageName: d.packageName ?? null,
+      amount: paidPaiseOf({ ...d, checkoutFields: undefined }) / 100,
+      creditAmount: creditPaiseOf(d) / 100,
       status: d.status,
       createdAt: d.createdAt,
     })),
