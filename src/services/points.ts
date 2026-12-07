@@ -12,7 +12,8 @@ export type LedgerKind =
   | 'admin_deduct'
   | 'game_stake'
   | 'game_win'
-  | 'stake_refund';
+  | 'stake_refund'
+  | 'referral_reward';
 
 /** Points granted by the platform (counted as issued). */
 export const ISSUED_KINDS = [
@@ -20,6 +21,7 @@ export const ISSUED_KINDS = [
   'promo',
   'coupon',
   'admin_award',
+  'referral_reward',
 ] as const;
 
 export interface PointsChange {
@@ -47,6 +49,7 @@ function validateChange(p: PointsChange) {
     'admin_award',
     'game_win',
     'stake_refund',
+    'referral_reward',
   ];
 
   const negativeKinds: LedgerKind[] = [

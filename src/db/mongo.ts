@@ -927,6 +927,38 @@ async function initializeMongoIndexes(db: Db): Promise<void> {
     id: -1,
   });
 
+  // Referral profiles
+await db.collection('referral_profiles').createIndex(
+  { userId: 1 },
+  { unique: true },
+);
+
+await db.collection('referral_profiles').createIndex(
+  { referralCode: 1 },
+  { unique: true },
+);
+
+// One referral attribution per invited user
+await db.collection('referral_events').createIndex(
+  { referredUserId: 1 },
+  { unique: true },
+);
+
+await db.collection('referral_events').createIndex(
+  { id: 1 },
+  { unique: true },
+);
+
+await db.collection('referral_events').createIndex(
+  { referrerId: 1, status: 1, createdAt: -1 },
+);
+
+// Idempotent referral reward claim records
+await db.collection('referral_reward_claims').createIndex(
+  { eventId: 1, userId: 1, rewardType: 1 },
+  { unique: true },
+);
+
   // Atomic numeric ID counter: MongoDB already has a unique _id index.
 
   console.log('MongoDB indexes initialized');

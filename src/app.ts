@@ -34,6 +34,9 @@ import { adminPayoutRouter } from './routes/admin/payout.js';
 import depositRoutes from './routes/deposits.js';
 import walletRoutes from './routes/wallet.js';
 import adminFunds from './routes/admin/funds.js';
+import adminReferrals from './routes/admin/referrals.js';
+import referralRoutes from './routes/referrals.js';
+
 
 
 export function createApp() {
@@ -80,11 +83,11 @@ app.set(
   v1.use('/otp', maintenanceGuard, otpRoutes);
   v1.use('/me', maintenanceGuard, requireUser, meRoutes);
   v1.use('/me', maintenanceGuard, requireUser, payoutRouter);
-v1.use('/me', maintenanceGuard, requireUser, meRoutes);
   v1.use('/push', maintenanceGuard, pushRoutes);
   v1.use('/markets', maintenanceGuard, marketRoutes); 
   v1.use('/subscriptions', subscriptionRoutes);
-    v1.use('/deposits', depositRoutes);                                  // PayU callback public hai, baaki routes me requireUser lagaya hai
+  v1.use('/deposits', depositRoutes);             
+  v1.use('/referrals', maintenanceGuard, requireUser, referralRoutes);  
   v1.use('/wallet', maintenanceGuard, requireUser, walletRoutes); 
   v1.use('/bids', maintenanceGuard, requireUser, bidRoutes);
   v1.use('/chart-rates', maintenanceGuard, chartRateRoutes);
@@ -100,7 +103,7 @@ v1.use('/me', maintenanceGuard, requireUser, meRoutes);
   });
   admin.use('/', adminPayoutRouter); 
   admin.use('/push', adminPush);
-  // admin.use('/admin', adminPayoutRouter);
+  admin.use('/referrals', adminReferrals);
   admin.use('/users', adminUsers);
   admin.use('/subscriptions', adminSubscriptions);
   admin.use('/funds', adminFunds);

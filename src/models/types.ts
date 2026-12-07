@@ -150,7 +150,8 @@ export type LedgerKind =
   | 'admin_deduct'
   | 'game_stake'
   | 'game_win'
-  | 'stake_refund';
+  | 'stake_refund'
+  | 'referral_reward';
 
 export interface VirtualPointsLedger {
   id: number;
