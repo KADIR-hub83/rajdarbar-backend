@@ -79,6 +79,28 @@ app.set(
   });
 
   const v1 = express.Router();
+    // Public Android app version information
+  app.get('/api/v1/public/app-version', (_req, res) => {
+    const downloadUrl = process.env.RAJDARBAR_APK_URL || '';
+
+    res.set('Cache-Control', 'public, max-age=60');
+
+    res.status(200).json({
+      success: true,
+      platform: 'android',
+      packageName: 'com.rajdarbar.matka',
+      versionCode: 1,
+      versionName: '1.0.0',
+      minimumVersionCode: 1,
+      forceUpdate: false,
+      downloadUrl,
+      releaseNotes: [
+        'RajDarbar initial release',
+        'Performance improvements',
+      ],
+      publishedAt: '2026-12-08T00:00:00.000Z',
+    });
+  });
   v1.use('/auth', maintenanceGuard, authRoutes);
   v1.use('/otp', maintenanceGuard, otpRoutes);
   v1.use('/me', maintenanceGuard, requireUser, meRoutes);
