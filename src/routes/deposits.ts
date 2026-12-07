@@ -175,7 +175,7 @@ router.get('/checkout/:txnid', async (req, res) => {
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy':
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action https://test.payu.in https://secure.payu.in; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action https:; base-uri 'none'; frame-ancestors 'none'",
     });
 
     return res.status(200).type('html').send(`<!DOCTYPE html>
