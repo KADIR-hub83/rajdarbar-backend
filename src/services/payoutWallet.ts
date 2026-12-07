@@ -1,9 +1,7 @@
 import type { ClientSession } from 'mongodb';
 import { collection, nextId } from '../db/mongo.js';
 
-const ACCOUNTS = 'virtual_points_accounts';
-const LEDGER = 'virtual_points_ledger';
-const BAL = 'balance'; // ← account doc me balance ka field name
+import { ACCOUNTS, LEDGER, BAL } from './wallet.js';
 
 export class InsufficientBalance extends Error {}
 

@@ -8,10 +8,12 @@ import { startResultFetchScheduler } from './services/result-fetch-scheduler.js'
 import { startMarketScraper, stopMarketScraper } from './services/market-scraper.js';
 import { startBidSettler } from './services/bidSettlement.js';
 import { ensureChartRateDefaults } from './services/chartRates.js';
+import { startDepositReconciler } from './routes/deposits.js';
 import { startRealtime, stopRealtime } from './lib/realtime.js';
 
 async function main() {
   await connectMongo();
+  startDepositReconciler();
   await ensureChartRateDefaults();
 await startRealtime();
 

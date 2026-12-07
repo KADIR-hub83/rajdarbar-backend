@@ -1,66 +1,70 @@
-import { collection, nextId } from '../db/mongo.js';
+import type { ClientSession } from 'mongodb';
+import { collection, nextId, withMongoTransaction } from '../db/mongo.js';
 
-/**
- * Wallet balance users document me paise (integer) me store hota hai.
- * Agar tumhare withdrawal/payout code me balance kisi aur field me hai,
- * to sirf ye ek constant badalna.
- */
-export const BALANCE_FIELD = 'walletBalancePaise';
+// Ek hi wallet: main Wallet tab (/points) wala account.
+export const ACCOUNTS = 'virtual_points_accounts';
+export const LEDGER = 'virtual_points_ledger';
+export const BAL = 'balance'; // ← Compass me account doc dekh kar field naam confirm karein
 
-const isDuplicateKey = (e: any) => e?.code === 11000;
+/** Balance rupees (points) me. */
+export async function getWalletBalance(userId: number): Promise<number> {
+  const a: any = await collection(ACCOUNTS).findOne({ userId } as any);
+  return Number(a?.[BAL] ?? 0);
+}
 
+/** Purane callers ke liye: paise me. (/wallet/me route isi ko use karta hai) */
 export async function getWalletBalancePaise(userId: number): Promise<number> {
-  const user: any = await collection('users').findOne(
-    { id: userId },
-    { projection: { [BALANCE_FIELD]: 1 } },
-  );
-  return Math.max(0, Math.round(Number(user?.[BALANCE_FIELD] ?? 0)));
+  return Math.max(0, Math.round((await getWalletBalance(userId)) * 100));
 }
 
 /**
- * Wallet me paisa add karta hai. (refType, refId) par unique index hai,
- * isliye same payment dobara credit nahi ho sakta.
- * Return: credited=false matlab ye payment pehle hi credit ho chuka hai.
+ * Wallet me paisa add karta hai (1 point = ₹1). Idempotent: (kind, ref) dobara credit nahi hota.
+ * session do to usi transaction me chalta hai, warna apni transaction banata hai.
  */
 export async function creditWallet(
   userId: number,
   amountPaise: number,
   meta: { refType: string; refId: number | string; note?: string },
+  session?: ClientSession,
 ): Promise<{ credited: boolean; balancePaise: number }> {
   if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
     throw new Error('Invalid credit amount');
   }
 
-  const now = new Date();
-
-  try {
-    await collection('wallet_ledger').insertOne({
-      id: await nextId('wallet_ledger'),
-      userId,
-      type: 'credit',
-      refType: meta.refType,
-      refId: meta.refId,
-      amountPaise,
-      note: meta.note ?? null,
-      createdAt: now,
-    });
-  } catch (e) {
-    if (isDuplicateKey(e)) {
-      return { credited: false, balancePaise: await getWalletBalancePaise(userId) };
-    }
-    throw e;
-  }
-
-  try {
-    await collection('users').updateOne(
-      { id: userId },
-      { $inc: { [BALANCE_FIELD]: amountPaise }, $set: { updatedAt: now } },
+  const run = async (s: ClientSession) => {
+    const ref = `${meta.refType}:${meta.refId}`;
+    const dup = await collection(LEDGER).findOne(
+      { ref, kind: meta.refType } as any,
+      { session: s, projection: { _id: 1 } },
     );
-  } catch (e) {
-    // Balance update fail hua to ledger entry hata do, taaki retry me dobara credit ho sake.
-    await collection('wallet_ledger').deleteOne({ refType: meta.refType, refId: meta.refId });
-    throw e;
-  }
+    if (dup) return { credited: false, balancePaise: await getWalletBalancePaise(userId) };
 
-  return { credited: true, balancePaise: await getWalletBalancePaise(userId) };
+    const points = amountPaise / 100;
+    const now = new Date();
+
+    const acc: any = await collection(ACCOUNTS).findOneAndUpdate(
+      { userId } as any,
+      { $inc: { [BAL]: points }, $set: { updatedAt: now }, $setOnInsert: { createdAt: now } } as any,
+      { session: s, upsert: true, returnDocument: 'after' },
+    );
+
+    await collection(LEDGER).insertOne(
+      {
+        id: await nextId('virtual_points_ledger'),
+        userId,
+        kind: meta.refType,
+        amount: points,
+        points,
+        balanceAfter: Number(acc?.[BAL] ?? points),
+        ref,
+        note: meta.note ?? null,
+        createdAt: now,
+      } as any,
+      { session: s },
+    );
+
+    return { credited: true, balancePaise: Math.round(Number(acc?.[BAL] ?? 0) * 100) };
+  };
+
+  return session ? run(session) : withMongoTransaction(run);
 }
