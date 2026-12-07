@@ -38,15 +38,21 @@ r.get('/summary', async (req, res, next) => {
 
 r.get('/leaderboard', async (req, res, next) => {
   try {
-    const query = z.object({
-      limit: z.coerce.number().int().min(1).max(100).default(20),
-    }).parse(req.query);
+    const query = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(100).default(10),
+      })
+      .parse(req.query);
 
-    const leaderboard = await getReferralLeaderboard(query.limit);
+    const result = await getReferralLeaderboard(
+      query.limit,
+      req.user!.id,
+    );
 
     res.json({
       success: true,
-      leaderboard,
+      items: result.items,
+      currentUser: result.currentUser,
     });
   } catch (error) {
     next(error);

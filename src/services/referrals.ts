@@ -322,30 +322,140 @@ export async function getReferralSummary(userId: number) {
 /**
  * Leaderboard based on verified referral registrations.
  */
-export async function getReferralLeaderboard(limit = 20) {
+
+/**
+ * Worldwide leaderboard based on verified referral registrations.
+ * Returns inviter name, user ID, verified referral count, rank,
+ * configured virtual-points bonus and current user's ranking.
+ */
+export async function getReferralLeaderboard(
+  limit = 20,
+  currentUserId?: number,
+) {
   const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
 
-  return collection<Stored<ReferralEvent>>('referral_events')
+  const events = collection<Stored<ReferralEvent>>('referral_events');
+  const users = collection('users');
+
+  const settings = await getReferralSettings();
+
+  const bonusPoints =
+    settings.leaderboardBonusEnabled &&
+    Number.isSafeInteger(settings.leaderboardBonusPoints) &&
+    settings.leaderboardBonusPoints > 0
+      ? settings.leaderboardBonusPoints
+      : 0;
+
+  const grouped = await events
     .aggregate([
-      { $match: { status: 'verified' } },
+      {
+        $match: {
+          status: 'verified',
+        },
+      },
       {
         $group: {
           _id: '$referrerId',
-          verifiedReferrals: { $sum: 1 },
+          referralCount: {
+            $sum: 1,
+          },
         },
       },
-      { $sort: { verifiedReferrals: -1, _id: 1 } },
-      { $limit: safeLimit },
+      {
+        $sort: {
+          referralCount: -1,
+          _id: 1,
+        },
+      },
+      {
+        $lookup: {
+          from: 'users',
+          let: {
+            referrerId: '$_id',
+          },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $eq: ['$id', '$$referrerId'],
+                },
+              },
+            },
+            {
+              $project: {
+                _id: 0,
+                name: 1,
+                fullName: 1,
+                username: 1,
+                displayName: 1,
+              },
+            },
+            {
+              $limit: 1,
+            },
+          ],
+          as: 'user',
+        },
+      },
+      {
+        $unwind: {
+          path: '$user',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
       {
         $project: {
           _id: 0,
-          userId: '$_id',
-          verifiedReferrals: 1,
+          userId: {
+            $toString: '$_id',
+          },
+          name: {
+            $ifNull: [
+              '$user.name',
+              {
+                $ifNull: [
+                  '$user.fullName',
+                  {
+                    $ifNull: [
+                      '$user.displayName',
+                      {
+                        $ifNull: ['$user.username', 'User'],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          referralCount: 1,
         },
       },
     ])
     .toArray();
+
+  const ranked = grouped.map((item: any, index: number) => ({
+    rank: index + 1,
+    userId: String(item.userId ?? ''),
+    name: String(item.name ?? 'User'),
+    referralCount: Number(item.referralCount ?? 0),
+    bonusPoints,
+  }));
+
+  const items = ranked.slice(0, safeLimit);
+
+  const currentUser = currentUserId
+    ? ranked.find((item) => item.userId === String(currentUserId))
+    : undefined;
+
+  return {
+    items,
+    currentUser: {
+      rank: currentUser?.rank ?? null,
+      referralCount: currentUser?.referralCount ?? 0,
+    },
+  };
 }
+
 
 /**
  * Admin verifies one referral.
