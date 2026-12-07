@@ -58,20 +58,60 @@ const creditPaiseOf = (d: any): number => {
   return Number.isSafeInteger(c) && c > 0 ? c : Number(d?.amountPaise);
 };
 
-/** PayU browser me wapas aata hai, isliye chhota HTML page dikhate hain. */
-const resultPage = (res: any, code: number, title: string, message: string) =>
-  res
+type ResultKind = 'success' | 'failed' | 'pending' | 'error';
+
+/** App ka deep link (sirf custom scheme, kabhi http/https nahi) taaki open-redirect na ho. */
+const isSafeAppReturnUrl = (u: unknown): u is string =>
+  typeof u === 'string' &&
+  u.length <= 200 &&
+  /^(?!https?:)[a-z][a-z0-9+.-]*:\/\/[a-z0-9.:\/_-]*payment-result$/i.test(u);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** PayU browser me wapas aata hai: animated result page + app me auto-return (deep link). */
+const resultPage = (
+  res: any,
+  code: number,
+  title: string,
+  message: string,
+  opts: { kind?: ResultKind; deepLink?: string | null; txnid?: string } = {},
+) => {
+  const kind: ResultKind = opts.kind ?? 'error';
+  const color =
+    kind === 'success' ? '#267447' : kind === 'failed' ? '#B64237' : kind === 'pending' ? '#B58A43' : '#6B6B6B';
+  const icon = kind === 'success' ? '&#10003;' : kind === 'failed' ? '&#10005;' : kind === 'pending' ? '&#8230;' : '!';
+
+  let link = '';
+  if (opts.deepLink && isSafeAppReturnUrl(opts.deepLink)) {
+    const sep = opts.deepLink.includes('?') ? '&' : '?';
+    link = `${opts.deepLink}${sep}status=${kind}&txnid=${encodeURIComponent(opts.txnid ?? '')}`;
+  }
+
+  return res
     .status(code)
-    .set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+    .set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' })
     .type('html')
     .send(`<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,Arial,sans-serif;background:#f5f6fa;color:#202124}
-.c{max-width:420px;width:100%;background:#fff;border-radius:18px;padding:32px 24px;text-align:center;box-shadow:0 8px 35px rgba(0,0,0,.08)}
-p{color:#666;line-height:1.6}</style></head>
-<body><div class="c"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p>
-<p>You can close this window and return to the app.</p></div></body></html>`);
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,Arial,sans-serif;background:#f5f6fa;color:#202124}
+.c{max-width:420px;width:100%;background:#fff;border-radius:22px;padding:36px 24px;text-align:center;box-shadow:0 8px 35px rgba(0,0,0,.08)}
+.ic{position:relative;width:84px;height:84px;border-radius:50%;margin:0 auto 20px;display:flex;align-items:center;justify-content:center;font-size:44px;font-weight:700;color:#fff;background:${color};animation:pop .45s cubic-bezier(.2,1.4,.4,1) both}
+.ic:after{content:"";position:absolute;inset:0;border-radius:50%;border:3px solid ${color};animation:ring 1s ease-out .2s both}
+@keyframes pop{from{transform:scale(0)}to{transform:scale(1)}}
+@keyframes ring{from{transform:scale(1);opacity:.6}to{transform:scale(1.9);opacity:0}}
+h2{margin:0 0 8px}p{color:#666;line-height:1.6;margin:6px 0}
+.btn{display:block;margin-top:22px;padding:14px;border-radius:12px;background:${color};color:#fff;text-decoration:none;font-weight:700}
+</style></head>
+<body><div class="c"><div class="ic">${icon}</div>
+<h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p>
+${link
+  ? `<p style="font-size:13px">Returning to the app&hellip;</p><a class="btn" href="${escapeHtml(link)}">Return to app</a>
+<script>setTimeout(function(){location.href=${JSON.stringify(link)};},1200);</script>`
+  : '<p style="font-size:13px">You can close this window and return to the app.</p>'}
+</div></body></html>`);
+};
 
 /* =========================================================
    SETTLE: PayU se verify karke wallet credit (idempotent)
@@ -197,35 +237,33 @@ router.post(
 
       // Hash PayU ke response ki integrity (txnid, amount, productinfo, status ...) check karta hai.
       if (!verifyPayUResponseHash(body)) {
-        return resultPage(res, 400, 'Invalid response', 'Payment response could not be verified.');
+        return resultPage(res, 400, 'Invalid response', 'Payment response could not be verified.', { kind: 'error' });
       }
 
       const txnid = String(body.txnid || '');
       const deposit: any = await collection('deposits').findOne({ txnid });
 
       if (!deposit) {
-        return resultPage(res, 404, 'Not found', 'Payment transaction not found.');
+        return resultPage(res, 404, 'Not found', 'Payment transaction not found.', { kind: 'error' });
       }
 
+      const page = (code: number, kind: ResultKind, title: string, msg: string) =>
+        resultPage(res, code, title, msg, { kind, deepLink: deposit.appReturnUrl ?? null, txnid });
+
       if (deposit.status === 'success') {
-        return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
+        return page(200, 'success', 'Payment successful', 'Your wallet has been credited.');
       }
 
       // Amount wahi hona chahiye jo hamne PayU ko bheja tha.
-      // (productinfo yahan compare nahi karte: hash pehle hi cover karta hai aur
-      //  PayU use badal bhi sakta hai.)
+      // (productinfo yahan compare nahi karte: hash pehle hi cover karta hai.)
       if (toPaise(body.amount) !== paidPaiseOf(deposit)) {
         console.error('[Deposit] callback amount mismatch', {
           txnid,
           callbackAmount: body.amount,
           expectedPaise: paidPaiseOf(deposit),
         });
-        return resultPage(
-          res,
-          400,
-          'Payment mismatch',
-          'Payment details do not match. If money was debited, it will be reviewed.',
-        );
+        await collection('deposits').updateOne({ txnid }, { $set: { needsReview: true, updatedAt: new Date() } });
+        return page(400, 'pending', 'Payment under review', 'Payment details need a quick review. If money was debited, your wallet will be updated.');
       }
 
       if (String(body.status || '').toLowerCase() !== 'success') {
@@ -239,25 +277,30 @@ router.post(
             },
           },
         );
-        return resultPage(res, 200, 'Payment failed', 'Your payment was not completed. No money was added.');
+        return page(200, 'failed', 'Payment failed', 'Your payment was not completed. No money was added.');
       }
 
       // Browser callback par bharosa nahi: PayU server se verify karke credit.
-      const status = await settleDeposit(deposit);
-
-      if (status === 'success') {
-        return resultPage(res, 200, 'Payment successful', 'Your wallet has been credited.');
+      // PayU ka verify kabhi 1-2 second late hota hai, isliye 3 baar retry.
+      let status = await settleDeposit(deposit);
+      for (let i = 0; i < 3 && status === 'pending'; i++) {
+        await sleep(1500);
+        const fresh = await collection('deposits').findOne({ txnid });
+        if (!fresh) break;
+        status = await settleDeposit(fresh);
       }
 
-      return resultPage(
-        res,
-        200,
-        'Confirming payment',
-        'We are confirming your payment. Your wallet will update shortly.',
-      );
+      if (status === 'success') {
+        return page(200, 'success', 'Payment successful', 'Your wallet has been credited.');
+      }
+      if (status === 'failed') {
+        return page(200, 'failed', 'Payment failed', 'Your payment was not completed. No money was added.');
+      }
+
+      return page(200, 'pending', 'Confirming payment', 'Your payment is being confirmed. The app will update your wallet automatically.');
     } catch (e) {
       console.error('[Deposit] callback error', e);
-      return resultPage(res, 500, 'Please wait', 'Something went wrong. If money was debited, your wallet will be updated automatically.');
+      return resultPage(res, 500, 'Please wait', 'Something went wrong. If money was debited, your wallet will be updated automatically.', { kind: 'pending' });
     }
   },
 );
@@ -432,6 +475,8 @@ router.post('/checkout', requireUser, async (req, res) => {
     udf2: 'deposit',
   });
 
+  const appReturnUrl = isSafeAppReturnUrl(req.body?.appReturnUrl) ? req.body.appReturnUrl : null;
+
   const now = new Date();
 
   await collection('deposits').insertOne({
@@ -445,6 +490,7 @@ router.post('/checkout', requireUser, async (req, res) => {
     productInfo,
     status: 'pending',
     method: 'payu',
+    appReturnUrl,
     paymentUrl: checkout.paymentUrl,
     checkoutFields: checkout.fields,
     createdAt: now,
