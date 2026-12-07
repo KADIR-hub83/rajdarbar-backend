@@ -110,7 +110,7 @@ router.post(
 
     if (claim.modifiedCount === 1) {
       try {
-        await creditWallet(deposit.userId, deposit.amountPaise, {
+        await creditWallet(deposit.userId, deposit.creditPaise ?? deposit.amountPaise, {
           refType: 'deposit',
           refId: deposit.id,
           note: `PayU ${verification.mihpayid ?? txnid}`,
@@ -201,23 +201,59 @@ setTimeout(function(){try{m.textContent='Redirecting to PayU...';f.submit();}cat
 // ---------------------------------------------------------------------------
 // Checkout banao: body { amount } rupees me.
 // ---------------------------------------------------------------------------
-router.post('/checkout', requireUser, async (req, res) => {
-  const amountPaise = toPaise(req.body?.amount);
 
-  if (!Number.isSafeInteger(amountPaise) || amountPaise < MIN_PAISE || amountPaise > MAX_PAISE) {
-    throw new HttpError(
-      400,
-      'INVALID_AMOUNT',
-      `Enter an amount between ₹${MIN_PAISE / 100} and ₹${MAX_PAISE / 100}`,
-    );
+
+router.get('/packages', async (_req, res) => {
+  const packages = await collection('fund_packages')
+    .find({ isActive: true, deletedAt: null })
+    .sort({ sortOrder: 1, createdAt: -1 })
+    .toArray();
+
+  return res.json({
+    items: packages.map((p: any) => ({
+      id: p.id,
+      name: p.name,
+      paymentAmount: p.paymentPaise / 100,
+      creditAmount: p.creditPaise / 100,
+      description: p.description || '',
+    })),
+  });
+});
+
+
+
+
+router.post('/checkout', requireUser, async (req, res) => {
+  const packageId = Number(req.body?.packageId);
+
+  if (!Number.isSafeInteger(packageId) || packageId < 1) {
+    throw new HttpError(400, 'INVALID_PACKAGE', 'Select a valid fund package');
   }
 
-  const user: any = await collection('users').findOne({ id: req.user!.id, deletedAt: null });
+  const fundPackage: any = await collection('fund_packages').findOne({
+    id: packageId,
+    isActive: true,
+    deletedAt: null,
+  });
+
+  if (!fundPackage) {
+    throw new HttpError(400, 'PACKAGE_UNAVAILABLE', 'This fund package is unavailable');
+  }
+
+  const amountPaise = Number(fundPackage.paymentPaise);
+  const creditPaise = Number(fundPackage.creditPaise);
+  const productInfo = `Fund package: ${fundPackage.name}`;
+
+  const user: any = await collection('users').findOne({
+    id: req.user!.id,
+    deletedAt: null,
+  });
   if (!user) throw new HttpError(404, 'USER_NOT_FOUND', 'User not found');
 
   const email = String(user.email || '').trim();
   const phone = String(user.mobile || '').trim();
-  const firstname = String(user.fullName || user.full_name || user.username || 'Customer').trim().slice(0, 60);
+  const firstname = String(user.fullName || user.full_name || user.username || 'Customer')
+    .trim().slice(0, 60);
 
   if (!email || !phone) {
     throw new HttpError(400, 'CONTACT_REQUIRED', 'Add your email address and mobile number before payment');
@@ -232,7 +268,7 @@ router.post('/checkout', requireUser, async (req, res) => {
   const checkout = createPayUCheckout({
     txnid,
     amount: amountPaise / 100,
-    productinfo: PRODUCT_INFO,
+    productinfo: productInfo,
     firstname,
     email,
     phone,
@@ -244,12 +280,17 @@ router.post('/checkout', requireUser, async (req, res) => {
 
   const now = new Date();
 
+  const depositId = await nextId('deposits');
+
   await collection('deposits').insertOne({
-    id: await nextId('deposits'),
+    id: depositId,
     txnid,
     userId: req.user!.id,
+    packageId: fundPackage.id,
+    packageName: fundPackage.name,
     amountPaise,
-    productInfo: PRODUCT_INFO,
+    creditPaise,
+    productInfo,
     status: 'pending',
     method: 'payu',
     paymentUrl: checkout.paymentUrl,
@@ -263,9 +304,11 @@ router.post('/checkout', requireUser, async (req, res) => {
     txnid,
     checkoutUrl: `${baseUrl}/api/v1/deposits/checkout/${encodeURIComponent(txnid)}`,
     amount: amountPaise / 100,
+    creditAmount: creditPaise / 100,
     status: 'pending',
   });
 });
+
 
 // Payment status (browser band hone ke baad app yahan se check karta hai).
 router.get('/payment/:txnid', requireUser, async (req, res) => {
