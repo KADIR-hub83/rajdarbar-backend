@@ -54,7 +54,7 @@ export type PayUCheckoutInput = {
   amount: number;
   productinfo: string;
   firstname: string;
-  email: string;
+  email?: string;
   phone: string;
   surl: string;
   furl: string;
@@ -74,7 +74,7 @@ export const createPayUCheckout = (input: PayUCheckoutInput) => {
     amount: input.amount.toFixed(2),
     productinfo: input.productinfo,
     firstname: input.firstname,
-    email: input.email,
+    email: input.email || '',
     phone: input.phone,
     surl: input.surl,
     furl: input.furl,

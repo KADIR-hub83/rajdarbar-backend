@@ -387,7 +387,7 @@ router.get('/checkout/:txnid', async (req, res) => {
     }
 
     const fields = deposit.checkoutFields as Record<string, string>;
-    const required = ['key', 'txnid', 'amount', 'productinfo', 'firstname', 'email', 'phone', 'surl', 'furl', 'hash'];
+    const required = ['key', 'txnid', 'amount', 'productinfo', 'firstname', 'phone', 'surl', 'furl', 'hash'];
     for (const f of required) {
       if (!fields[f]) {
         console.error(`[PayU] Missing checkout field: ${f}`);
