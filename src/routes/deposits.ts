@@ -492,8 +492,8 @@ router.post('/checkout', requireUser, async (req, res) => {
     .trim()
     .slice(0, 60);
 
-  if (!email || !phone) {
-    throw new HttpError(400, 'CONTACT_REQUIRED', 'Add your email address and mobile number before payment');
+  if (!phone) {
+    throw new HttpError(400, 'CONTACT_REQUIRED', 'Add your mobile number before payment');
   }
 
   // Spam/abuse se bachne ke liye: thode samay me bahut saare pending checkouts nahi.
