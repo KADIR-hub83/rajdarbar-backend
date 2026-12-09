@@ -122,6 +122,13 @@ r.post('/markets/:id', async (req, res) => {
  * Date range is inclusive of from and exclusive of to.
  * All queries are scoped to the authenticated user.
  */
+
+/**
+ * My bid history.
+ * Date range is inclusive of from and exclusive of to.
+ * All queries are scoped to the authenticated user.
+ * Current market results are attached for pending bids.
+ */
 r.get('/', async (req, res) => {
   const p = pageQ.extend({
     marketId: z.coerce.number().int().positive().optional(),
@@ -162,8 +169,78 @@ r.get('/', async (req, res) => {
       .toArray(),
   ]);
 
-  return res.json(paged(items.map(bidView), total, p));
+  // Fetch current market results for only the markets in this page.
+  const marketIds = [
+    ...new Set(items.map((bid: any) => bid.marketId)),
+  ];
+
+  const markets = marketIds.length
+    ? await collection('markets')
+        .find(
+          { id: { $in: marketIds } },
+          {
+            projection: {
+              id: 1,
+              openPanna: 1,
+              jodi: 1,
+              closePanna: 1,
+              result: 1,
+              resultUpdatedAt: 1,
+            },
+          },
+        )
+        .toArray()
+    : [];
+
+  const marketMap = new Map(
+    markets.map((market: any) => [market.id, market]),
+  );
+
+  const enrichedItems = items.map((bid: any) => {
+    const view = bidView(bid);
+    const market: any = marketMap.get(bid.marketId);
+
+    if (!market) {
+      return {
+        ...view,
+        openResult: '',
+        marketResult: '',
+        marketJodi: '',
+        closeResult: '',
+        marketResultAt: null,
+      };
+    }
+
+    const marketResult = String(market.result ?? '').trim();
+
+    const resultParts = marketResult.split('-');
+    const resultOpenPanna = resultParts[0] ?? '';
+
+    const openPanna =
+      String(market.openPanna ?? '').trim() || resultOpenPanna;
+      const resultOpenDigit =
+  resultParts[1]?.length === 1 &&
+  /^\d$/.test(resultParts[1])
+    ? resultParts[1]
+    : String(market.jodi ?? '').trim().charAt(0);
+
+const openResult = openPanna
+  ? `${openPanna}-${resultOpenDigit || '*'}-***`
+  : '';
+
+    return {
+      ...view,
+      openResult: openResult,
+      marketResult,
+      marketJodi: String(market.jodi ?? '').trim(),
+      closeResult: String(market.closePanna ?? '').trim(),
+      marketResultAt: market.resultUpdatedAt ?? null,
+    };
+  });
+
+  return res.json(paged(enrichedItems, total, p));
 });
+
 
 /**
  * Permanently delete ONLY the authenticated user's pending bid.
