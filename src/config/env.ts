@@ -1,3 +1,4 @@
+
 import 'dotenv/config';
 import { z } from 'zod';
 
@@ -9,14 +10,12 @@ const Schema = z.object({
   MONGODB_URI: z.string().min(1, 'MONGODB_URI is required'),
   MONGODB_DB: z.string().min(1, 'MONGODB_DB is required'),
 
-  // Legacy PostgreSQL (temporary during migration)
+  // Legacy PostgreSQL
   DATABASE_URL: z.string().optional(),
-
-
 
   REDIS_URL: z.string().optional(),
 
-    // Supabase Storage - server-side secrets only
+  // Supabase Storage
   SUPABASE_URL: z.string().url().optional(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1).optional(),
 
@@ -32,19 +31,27 @@ const Schema = z.object({
   BCRYPT_COST: z.coerce.number().min(4).max(15).default(12),
   APP_TIMEZONE: z.string().default('UTC'),
 
-// SMS providers
-OTP_PROVIDER: z.enum(['android', 'otpflow']).default('android'),
+  // SMS providers
+  OTP_PROVIDER: z.enum(['android', 'otpflow', 'apitxt']).default('android'),
 
-SMS_GATEWAY_BASE_URL: z.string().url().optional(),
-SMS_GATEWAY_API_KEY: z.string().optional(),
+  SMS_GATEWAY_BASE_URL: z.string().url().optional(),
+  SMS_GATEWAY_API_KEY: z.string().optional(),
 
-OTPFLOW_BASE_URL: z.string().url().default('https://otpflow.in'),
-OTPFLOW_API_KEY: z.string().optional(),
+  OTPFLOW_BASE_URL: z.string().url().default('https://otpflow.in'),
+  OTPFLOW_API_KEY: z.string().optional(),
+
+  // APITxT Unified OTP API
+  APITXT_AUTHKEY: z.string().optional(),
+  APITXT_TEMPLATE_ID: z.string().optional(),
 
   SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
-    MARKETS_SCRAPER_ENABLED: z.enum(['true', 'false']).default('true'),
+  MARKETS_SCRAPER_ENABLED: z.enum(['true', 'false']).default('true'),
   MARKETS_SCRAPE_INTERVAL_SECONDS: z.coerce.number().int().min(30).max(3600).default(30),
-  MARKETS_SOURCES: z.string().default('https://dpboss.net.in,https://sattamatka.world,https://spboss.mobi'),
+
+  MARKETS_SOURCES: z.string().default(
+    'https://dpboss.net.in,https://sattamatka.world,https://spboss.mobi'
+  ),
+
   MARKETS_DEFAULT_VISIBLE: z.enum(['true', 'false']).default('false'),
 });
 
@@ -79,6 +86,16 @@ if (env.NODE_ENV === 'production') {
   ) {
     console.error(
       'OTPFLOW_API_KEY is required when OTP_PROVIDER=otpflow.'
+    );
+    process.exit(1);
+  }
+
+  if (
+    env.OTP_PROVIDER === 'apitxt' &&
+    !env.APITXT_AUTHKEY
+  ) {
+    console.error(
+      'APITXT_AUTHKEY is required when OTP_PROVIDER=apitxt.'
     );
     process.exit(1);
   }

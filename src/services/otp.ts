@@ -1,3 +1,4 @@
+
 import { env } from '../config/env.js';
 
 import type { Document } from 'mongodb';
@@ -28,6 +29,23 @@ export const maskTarget = (t: string) =>
 
 function otpCollection() {
   return collection<StoredOtp>('otp_codes');
+}
+
+/**
+ * Normalize an Indian mobile number to exactly 10 digits.
+ */
+function normalizeIndianMobile(target: string): string {
+  const mobile = target.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+
+  if (!/^[6-9]\d{9}$/.test(mobile)) {
+    throw new HttpError(
+      400,
+      'INVALID_MOBILE',
+      'A valid 10-digit Indian mobile number is required'
+    );
+  }
+
+  return mobile;
 }
 
 async function deliver(
@@ -119,66 +137,56 @@ async function deliver(
     return undefined;
   }
 
-  // OTP FLOW PROVIDER
-  if (env.OTP_PROVIDER === 'otpflow') {
-    if (!env.OTPFLOW_API_KEY) {
+  // APITXT UNIFIED OTP API
+  if (env.OTP_PROVIDER === 'apitxt') {
+    if (!env.APITXT_AUTHKEY) {
       throw new HttpError(
         503,
-        'OTPFLOW_NOT_CONFIGURED',
-        'OTP Flow API key is not configured'
+        'APITXT_NOT_CONFIGURED',
+        'APITxT authentication key is not configured'
       );
     }
 
-    const mobile = target.replace(/^\+91/, '');
+    const mobile = normalizeIndianMobile(target);
 
-    if (!/^[6-9]\d{9}$/.test(mobile)) {
-      throw new HttpError(
-        400,
-        'INVALID_MOBILE',
-        'OTP Flow requires a valid 10-digit Indian mobile number'
-      );
+    const form = new URLSearchParams({
+      authkey: env.APITXT_AUTHKEY,
+      mobile: `91${mobile}`,
+      otp: String(code),
+      channel: 'sms',
+    });
+
+    if (env.APITXT_TEMPLATE_ID) {
+      form.set('template_id', env.APITXT_TEMPLATE_ID);
     }
-
-    const ttl = (await getSettings()).otp_ttl_minutes;
-
-    const purposeLabel: Record<Purpose, string> = {
-      verify_signup: 'registration',
-      verify_contact: 'contact verification',
-      reset_password: 'password reset',
-    };
 
     let res: Response;
 
     try {
-      res = await fetch(
-        `${env.OTPFLOW_BASE_URL.replace(/\/+$/, '')}/send-otp`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${env.OTPFLOW_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            number: mobile,
-            purpose: purposeLabel[purpose],
-            ttl: Math.max(5, Math.min(120, ttl)),
-            otp: code,
-          }),
-          signal: AbortSignal.timeout(15000),
-        }
-      );
+      res = await fetch('https://apitxt.com/api/sendOTP', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: form.toString(),
+        signal: AbortSignal.timeout(15000),
+      });
     } catch {
       throw new HttpError(
         502,
-        'OTPFLOW_UNAVAILABLE',
-        'OTP Flow service is unavailable'
+        'APITXT_UNAVAILABLE',
+        'APITxT service is unavailable'
       );
     }
 
     let result: {
-      success?: boolean;
-      otp_id?: string;
+      status?: string;
       message?: string;
+      data?: {
+        request_id?: string;
+        cost?: number;
+      };
     };
 
     try {
@@ -186,20 +194,20 @@ async function deliver(
     } catch {
       throw new HttpError(
         502,
-        'OTPFLOW_INVALID_RESPONSE',
-        'Invalid response from OTP Flow'
+        'APITXT_INVALID_RESPONSE',
+        'Invalid response from APITxT'
       );
     }
 
-    if (!res.ok || !result.success || !result.otp_id) {
+    if (!res.ok || result.status !== 'success') {
       throw new HttpError(
         502,
-        'OTPFLOW_SEND_FAILED',
-        result.message || 'OTP Flow could not send the SMS'
+        'APITXT_SEND_FAILED',
+        result.message || 'APITxT could not send the OTP'
       );
     }
 
-    return result.otp_id;
+    return result.data?.request_id;
   }
 
   throw new HttpError(
@@ -208,6 +216,7 @@ async function deliver(
     'Configured OTP provider is not supported'
   );
 }
+
 /**
  * MongoDB OTP creation.
  * The optional legacy argument temporarily keeps old PostgreSQL callers
@@ -244,13 +253,13 @@ export async function sendOtp(
   const ttl = (await getSettings()).otp_ttl_minutes;
   const channel = channelOf(target);
 
-if (channel !== 'sms') {
-  throw new HttpError(
-    400,
-    'MOBILE_OTP_ONLY',
-    'OTP verification is available only by mobile SMS'
-  );
-}
+  if (channel !== 'sms') {
+    throw new HttpError(
+      400,
+      'MOBILE_OTP_ONLY',
+      'OTP verification is available only by mobile SMS'
+    );
+  }
 
   const otp: OtpCode = {
     id: await nextId('otp_codes'),
@@ -265,26 +274,27 @@ if (channel !== 'sms') {
     createdAt: now,
   };
 
-await otpCollection().insertOne(otp as StoredOtp);
+  await otpCollection().insertOne(otp as StoredOtp);
 
-try {
-  const otpFlowId = await deliver(channel, target, code, purpose);
+  try {
+    const providerRequestId = await deliver(channel, target, code, purpose);
 
-  if (otpFlowId) {
+    // Store APITxT request_id in the existing compatible MongoDB field.
+    if (providerRequestId) {
+      await otpCollection().updateOne(
+        { id: otp.id },
+        { $set: { otpFlowId: providerRequestId } }
+      );
+    }
+  } catch (error) {
+    // Failed delivery OTP ko unusable mark karo.
     await otpCollection().updateOne(
-      { id: otp.id },
-      { $set: { otpFlowId } }
+      { id: otp.id, consumedAt: null },
+      { $set: { consumedAt: new Date() } }
     );
-  }
-} catch (error) {
-  // Failed delivery OTP ko unusable mark karo.
-  await otpCollection().updateOne(
-    { id: otp.id, consumedAt: null },
-    { $set: { consumedAt: new Date() } }
-  );
 
-  throw error;
-}
+    throw error;
+  }
 }
 
 /**
@@ -324,6 +334,7 @@ export async function consumeOtp(
 
   const expectedHash = sha256(`${target}:${purpose}:${code}`);
 
+  // First check our own locally stored OTP hash.
   if (!safeEqual(row.codeHash, expectedHash)) {
     await otpCollection().updateOne(
       {
@@ -339,79 +350,9 @@ export async function consumeOtp(
     throw bad;
   }
 
+  // APITxT sends the code; local hash validation above verifies it.
 
-    // OTP FLOW PROVIDER VERIFICATION
-  if (env.OTP_PROVIDER === 'otpflow') {
-    if (!env.OTPFLOW_API_KEY || !row.otpFlowId) {
-      throw new HttpError(
-        503,
-        'OTPFLOW_VERIFICATION_NOT_CONFIGURED',
-        'OTP Flow verification is not configured for this OTP'
-      );
-    }
-
-    let verifyRes: Response;
-
-    try {
-      verifyRes = await fetch(
-        `${env.OTPFLOW_BASE_URL.replace(/\/+$/, '')}/verify-otp`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${env.OTPFLOW_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            otp_id: row.otpFlowId,
-            otp: code,
-          }),
-          signal: AbortSignal.timeout(15000),
-        }
-      );
-    } catch {
-      throw new HttpError(
-        502,
-        'OTPFLOW_VERIFY_UNAVAILABLE',
-        'OTP Flow verification service is unavailable'
-      );
-    }
-
-    let verifyResult: {
-      success?: boolean;
-      verified?: boolean;
-      message?: string;
-    };
-
-    try {
-      verifyResult = await verifyRes.json() as typeof verifyResult;
-    } catch {
-      throw new HttpError(
-        502,
-        'OTPFLOW_VERIFY_INVALID_RESPONSE',
-        'Invalid response from OTP Flow verification'
-      );
-    }
-
-    if (
-      !verifyRes.ok ||
-      !verifyResult.success ||
-      !verifyResult.verified
-    ) {
-      await otpCollection().updateOne(
-        {
-          id: row.id,
-          consumedAt: null,
-          attempts: { $lt: 5 },
-        },
-        {
-          $inc: { attempts: 1 },
-        }
-      );
-
-      throw bad;
-    }
-  }
-
+  // Atomically consume the OTP only after successful validation.
   const consumed = await otpCollection().updateOne(
     {
       id: row.id,
