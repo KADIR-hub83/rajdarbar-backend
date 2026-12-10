@@ -36,6 +36,8 @@ import walletRoutes from './routes/wallet.js';
 import adminFunds from './routes/admin/funds.js';
 import adminReferrals from './routes/admin/referrals.js';
 import referralRoutes from './routes/referrals.js';
+import { slikpayCallback } from './services/payoutGateway.js';
+import { payoutErrorHandler, wrap } from './routes/payout.js';
 
 
 
@@ -54,6 +56,8 @@ const healthCheck = (_req: any, res: any) => {
     uptime: Math.floor(process.uptime()),
   });
 };
+
+app.post('/webhooks/slikpay', express.json(), wrap(async (req, res) => res.json(await slikpayCallback(req))), payoutErrorHandler);
 
 app.get('/', healthCheck);
 // app.get('/health', healthCheck);
